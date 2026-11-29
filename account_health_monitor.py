@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import aiohttp
-from telegram import ForceReply, InputMediaPhoto
+from telegram import ForceReply, InputMediaPhoto, WebAppInfo
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, MessageHandler, filters
@@ -244,6 +244,7 @@ class AccountMonitorPanel:
         self.lookup_grant = lookup_grant
         self.grant = grant
         self.actor_views = {}
+        self.mini_app = False
         self.client = client
         self.scope = scope
         self.ack = ack
@@ -274,9 +275,45 @@ class AccountMonitorPanel:
         except (KeyError, ValueError):
             logger.warning("Integrasi Account Monitor dilewati karena konfigurasi belum lengkap.")
             return None
-        return cls(owner, client, scope, ack, background_options, lookup_grant=lookup_grant)
+        panel = cls(owner, client, scope, ack, background_options, lookup_grant=lookup_grant)
+        panel.mini_app = os.environ.get("ACCOUNT_MONITOR_MINI_APP") == "1"
+        return panel
+
+    def mini_button(self, *, account_id=None, peer_id=None):
+        url = self.client.url.removesuffix("/v1/admin") + "/monitor/"
+        if peer_id:
+            url += f"?view=peer&id={int(peer_id)}"
+        elif account_id:
+            url += f"?view=account&id={int(account_id)}"
+        return Button("Buka Mini App", web_app=WebAppInfo(url))
+
+    async def launch_mini_app(self, update, context):
+        query = update.callback_query
+        user, chat = update.effective_user, update.effective_chat
+        if (not user or not chat or chat.type != "private" or chat.id != user.id
+                or user.id != self.owner and not (self.lookup_grant and await self.lookup_grant(user.id))):
+            if query:
+                await self.ack(query, "⛔ Akses ditolak.")
+            return
+        markup = InlineKeyboardMarkup([
+            [self.mini_button()], [Button("⬅️ Kembali", callback_data=BACK)],
+        ])
+        with self.scope("admin"):
+            if not query:
+                await update.effective_message.reply_text("Account Monitor", reply_markup=markup)
+                return
+            await self.ack(query)
+            try:
+                await query.edit_message_text("<b>Account Monitor</b>", parse_mode="HTML", reply_markup=markup)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    await query.message.reply_text("Account Monitor", reply_markup=markup)
 
     def register(self, app):
+        if self.mini_app:
+            app.add_handler(CallbackQueryHandler(self.launch_mini_app, pattern=r"^am:"))
+            app.add_handler(CommandHandler("monitor_input", self.launch_mini_app))
+            return
         app.add_handler(CallbackQueryHandler(self.route_callback, pattern=r"^am:"))
         app.add_handler(CommandHandler("monitor_input", self.route_message))
         panel = self
@@ -1297,7 +1334,10 @@ class AccountMonitorPanel:
         await self.client.close()
 
     async def send(self, bot, text, *, account_id=None, peer_id=None):
-        rows = [[button("Buka detail", "peer" if peer_id else "account", peer_id or account_id)]] if peer_id or account_id else []
+        if self.mini_app:
+            rows = [[self.mini_button(account_id=account_id, peer_id=peer_id)]]
+        else:
+            rows = [[button("Buka detail", "peer" if peer_id else "account", peer_id or account_id)]] if peer_id or account_id else []
         with self.scope("admin"):
             await bot.send_message(
                 self.owner, text, reply_markup=InlineKeyboardMarkup(rows) if rows else None, protect_content=True, disable_web_page_preview=True,

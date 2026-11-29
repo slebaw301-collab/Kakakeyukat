@@ -43,6 +43,7 @@ from contextlib import contextmanager, AsyncExitStack
 import telegram.error
 import database_backup
 import order_delivery
+from monitor_mini_auth import AUTH_PATH, create_authorizer
 from premium_emoji import (
     PremiumEmoji, PremiumEmojiBot, SETTING as PREMIUM_EMOJI_SETTING, input_custom_emoji, preview_emoji,
 )
@@ -4830,6 +4831,10 @@ async def _start_webhook_server():
 
     # /health tetap sederhana untuk platform; /ready memberi readiness internal lebih lengkap.
     webhook_app.router.add_post('/webhook/autogopay', autogopay_webhook_handler)
+    if _account_monitor is not None and _account_monitor.mini_app:
+        webhook_app.router.add_post(AUTH_PATH, create_authorizer(
+            TOKEN, _account_monitor.client.key, ADMIN_ID, _super_admin_grant,
+        ))
     webhook_app.router.add_get('/health', lambda r: aio_web.Response(text='ok'))
     webhook_app.router.add_get('/ready', _readiness_handler)
     webhook_app.router.add_get('/', lambda r: aio_web.Response(text='Hyper Family Store Bot - OK'))

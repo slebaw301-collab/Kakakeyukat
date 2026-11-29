@@ -3,8 +3,6 @@ import base64
 import asyncio
 import re
 import json
-import csv
-import zipfile
 import html as html_module
 import hmac
 import hashlib
@@ -43,6 +41,8 @@ from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager, AsyncExitStack
 import telegram.error
+import database_backup
+import order_delivery
 from premium_emoji import (
     PremiumEmoji, PremiumEmojiBot, SETTING as PREMIUM_EMOJI_SETTING, input_custom_emoji, preview_emoji,
 )
@@ -272,6 +272,16 @@ def _safe_int(value, default=0) -> int:
         return default
 
 
+def _payment_amount(value):
+    if type(value) is int:
+        return value
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,15}", value.strip()):
+        return int(value)
+    return -1
+
+
 def _env_int(name: str, default: int, minimum: int = 1, maximum: int = 1000) -> int:
     value = _safe_int(os.environ.get(name), default)
     return max(minimum, min(maximum, value))
@@ -299,7 +309,9 @@ TOKEN = os.environ.get("BOT_TOKEN")
 _ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 APP_ENV = os.environ.get("APP_ENV") or os.environ.get("ENV") or "development"
-BOT_RELEASE = "2026-11-26-hyper-store-semantic-emoji"
+BOT_RELEASE = "2026-11-30-hyper-store-operations"
+_PROCESS_STARTED = _time.monotonic()
+_PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 
 # AutoGoPay gateway: GoPay utama, ShopeePay merchant sebagai cadangan.
 AUTOGOPAY_API_KEY = (os.environ.get("AUTOGOPAY_API_KEY") or "").strip()
@@ -1314,8 +1326,7 @@ async def _read_json_response(response: aiohttp.ClientResponse) -> dict:
         return result if isinstance(result, dict) else {"data": result}
     except json.JSONDecodeError:
         logger.error(
-            f"[PAYMENT] Respons non-JSON dari provider (HTTP {response.status}): "
-            f"{raw_text[:500]}"
+            "[PAYMENT] Respons non-JSON dari provider (HTTP %s)", response.status
         )
         return {"success": False, "message": raw_text[:500], "_invalid_json": True}
 
@@ -1395,6 +1406,7 @@ def _normalize_shopeepay_transaction(data: dict, fallback_amount: int = 0) -> di
 _autogopay_circuit_failures = 0
 _autogopay_circuit_open_until = 0.0
 _autogopay_circuit_last_log = 0.0
+_gateway_observations = {}
 
 def _autogopay_circuit_is_open() -> bool:
     global _autogopay_circuit_last_log
@@ -1409,12 +1421,18 @@ def _autogopay_circuit_is_open() -> bool:
         )
     return True
 
+def _record_gateway_observation(source, healthy):
+    _gateway_observations[source] = (healthy, now_wib())
+
+
 def _autogopay_record_success():
+    _record_gateway_observation('GoPay', True)
     global _autogopay_circuit_failures, _autogopay_circuit_open_until
     _autogopay_circuit_failures = 0
     _autogopay_circuit_open_until = 0.0
 
 def _autogopay_record_failure():
+    _record_gateway_observation('GoPay', False)
     global _autogopay_circuit_failures, _autogopay_circuit_open_until
     _autogopay_circuit_failures += 1
     if _autogopay_circuit_failures >= AUTOGOPAY_CIRCUIT_FAILURES:
@@ -1538,22 +1556,26 @@ async def _autogopay_get_shopeepay_status(order_sn: str, fallback_amount: int = 
             ) as response:
                 result = await _read_json_response(response)
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    logger.warning(f"[SHOPEEPAY] Gagal cek status HTTP {response.status}: {result}")
+                    logger.warning("[SHOPEEPAY] Gagal cek status HTTP %s", response.status)
+                    _record_gateway_observation("ShopeePay", False)
                     return None
                 data = _extract_autogopay_data(result)
                 if data.get("order_sn") is not None and str(data["order_sn"]) != str(order_sn):
                     logger.error("[SHOPEEPAY] ID status tidak cocok; respons ditolak.")
+                    _record_gateway_observation("ShopeePay", False)
                     return None
                 normalized = _normalize_shopeepay_transaction(data, fallback_amount)
                 if normalized["status"] == "completed" and (
-                    _safe_int(data.get("amount"), -1) != _safe_int(fallback_amount)
+                    _payment_amount(data.get("amount")) != _safe_int(fallback_amount)
                     or _safe_int(fallback_amount) <= 0
                 ):
                     logger.error("[SHOPEEPAY] Nominal status tidak cocok; respons ditolak.")
+                    _record_gateway_observation("ShopeePay", False)
                     return None
                 normalized["provider_transaction_id"] = (
                     normalized.get("provider_transaction_id") or str(order_sn)
                 )
+                _record_gateway_observation("ShopeePay", True)
                 return normalized
     except asyncio.TimeoutError:
         logger.warning(f"[SHOPEEPAY] Timeout cek status {order_sn}")
@@ -1563,6 +1585,7 @@ async def _autogopay_get_shopeepay_status(order_sn: str, fallback_amount: int = 
         logger.error(f"[SHOPEEPAY] Error cek status {order_sn}: {e}", exc_info=True)
     finally:
         _record_latency("shopeepay-status", _time.monotonic() - started)
+    _record_gateway_observation("ShopeePay", False)
     return None
 
 
@@ -1586,7 +1609,7 @@ async def _autogopay_get_status(transaction_id: str, fallback_amount: int = 0):
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
                     if response.status == 429 or response.status >= 500:
                         _autogopay_record_failure()
-                    logger.warning(f"[AUTOGOPAY] Gagal cek status HTTP {response.status}: {result}")
+                    logger.warning("[AUTOGOPAY] Gagal cek status HTTP %s", response.status)
                     return None
                 data = _extract_autogopay_data(result)
                 response_id = data.get("transaction_id") or data.get("id")
@@ -1599,7 +1622,7 @@ async def _autogopay_get_status(transaction_id: str, fallback_amount: int = 0):
                 # an explicit amount must still match the persisted invoice.
                 if normalized["status"] == "completed" and (
                     _safe_int(fallback_amount) <= 0 or
-                    ("amount" in data and _safe_int(data.get("amount"), -1) != _safe_int(fallback_amount))
+                    ("amount" in data and _payment_amount(data.get("amount")) != _safe_int(fallback_amount))
                 ):
                     logger.error("[AUTOGOPAY] Nominal status tidak cocok; respons ditolak.")
                     return None
@@ -1861,7 +1884,7 @@ def async_wrap_admin(func):
         return await run_db_admin(func, *args, **kwargs)
     return run
 
-def init_db():
+def init_db(*, seed_products=True):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             c.execute("""
@@ -2015,7 +2038,7 @@ def init_db():
 
             c.execute("SELECT COUNT(*) as cnt FROM products")
             row = c.fetchone()
-            if row["cnt"] == 0:
+            if seed_products and row["cnt"] == 0:
                 c.executemany(
                     """INSERT INTO products (paket_id, nama, emoji, deskripsi, harga, link)
                        VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
@@ -2115,9 +2138,7 @@ async def _publish_public_testimonial(bot, order_id, *, manual=False):
         if target >= 0 or target == ADMIN_ID or str(target) == str(admin_channel or '').strip():
             logger.warning('[PUBLIC TESTI] Channel publik harus berbeda dari tujuan notifikasi admin.')
             return 'disabled'
-        # The public receipt follows payment confirmation. Its requested display
-        # label does not alter the actual delivery state or prerequisite checks.
-        if not order or order.get('status') != 'completed':
+        if not order or order.get('status') != 'completed' or not _previously_granted(order):
             return 'not_ready'
         paket = await get_product(order['paket_id']) or {'nama':'Produk','harga':0}
         username = getattr(bot, 'username', None)
@@ -3152,7 +3173,7 @@ def _mark_order_completed_sync(order_id, expected_status="waiting"):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             c.execute(
-                "UPDATE orders SET status='completed' WHERE order_id=%s AND status=%s RETURNING id, user_id",
+                "UPDATE orders SET status='completed', payment_verified_at=NOW() WHERE order_id=%s AND status=%s AND provider_transaction_id IS NULL RETURNING id, user_id",
                 (order_id, expected_status)
             )
             row = c.fetchone()
@@ -3205,7 +3226,7 @@ def update_order_provider_status(order_id: str, provider_status: str):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             c.execute(
-                "UPDATE orders SET provider_status=%s WHERE order_id=%s AND provider_status IS DISTINCT FROM %s",
+                "UPDATE orders SET provider_status=%s WHERE order_id=%s AND payment_verified_at IS NULL AND provider_status IS DISTINCT FROM %s",
                 (str(provider_status).lower(), order_id, str(provider_status).lower())
             )
 
@@ -3221,26 +3242,24 @@ def get_completed_order_for_user(order_id: str, user_id: int):
             row = c.fetchone()
             return dict(row) if row else None
 
-@async_wrap
-def check_prerequisites_sync(user_id: int, requires_paket_ids_str: str) -> list:
-    """Cek pemenuhan syarat pembelian paket."""
-    if not requires_paket_ids_str:
-        return []
-    required_ids = [p.strip() for p in requires_paket_ids_str.split(",") if p.strip()]
+def _prerequisites_missing(cursor, user_id, requirements):
+    required_ids = _split_required_ids(requirements)
     if not required_ids:
         return []
-    delivery_clause = "AND delivery_status = 'sent'" if PREREQUISITE_REQUIRES_DELIVERY else ""
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                f"""SELECT DISTINCT paket_id FROM orders
-                   WHERE user_id=%s AND status='completed'
-                     {delivery_clause}
-                     AND paket_id = ANY(%s)""",
-                (user_id, required_ids)
-            )
-            done_ids = {row["paket_id"] for row in c.fetchall()}
-            return [pid for pid in required_ids if pid not in done_ids]
+    delivery_clause = f"AND {order_delivery.GRANTED}" if PREREQUISITE_REQUIRES_DELIVERY else ""
+    cursor.execute(
+        f"""SELECT DISTINCT paket_id FROM orders WHERE user_id=%s AND status='completed'
+            {delivery_clause} AND paket_id=ANY(%s)""",
+        (user_id, required_ids),
+    )
+    owned = {row["paket_id"] for row in cursor}
+    return [paket_id for paket_id in required_ids if paket_id not in owned]
+
+
+@async_wrap
+def check_prerequisites_sync(user_id, requires_paket_ids_str):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        return _prerequisites_missing(cursor, user_id, requires_paket_ids_str)
 
 @async_wrap
 def set_admin_msg_id(order_id, msg_id):
@@ -3254,83 +3273,63 @@ def set_buyer_msg_id(order_id, msg_id):
         with conn.cursor() as c:
             c.execute("UPDATE orders SET buyer_msg_id=%s WHERE order_id=%s", (msg_id, order_id))
 
-@async_wrap
-def set_sent_link(order_id, link):
-    """Tandai link benar-benar sudah terkirim ke buyer."""
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                """UPDATE orders
-                   SET sent_link=%s, delivery_status='sent', delivery_error=NULL
-                   WHERE order_id=%s""",
-                (link, order_id)
-            )
+def _delivery_schema_sync():
+    with db_session_safe() as conn, conn, conn.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(726113001)")
+        cursor.execute(order_delivery.SCHEMA)
+
 
 @async_wrap
-def set_delivery_status(order_id: str, status: str, error: str = None):
-    allowed = {'not_sent', 'pending', 'sent', 'failed', 'held'}
-    if status not in allowed:
-        status = 'failed'
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                """UPDATE orders
-                   SET delivery_status=%s, delivery_error=%s
-                   WHERE order_id=%s""",
-                (status, error, order_id)
-            )
+def _order_transition(operation, *args, **kwargs):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        return operation(cursor, *args, **kwargs)
 
-@async_wrap
-def mark_delivery_held(order_id: str, reason: str = 'Syarat belum terpenuhi'):
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                """UPDATE orders
-                   SET delivery_status='held', delivery_error=%s
-                   WHERE order_id=%s""",
-                (reason, order_id)
-            )
-
-@async_wrap
-def reset_delivery_claim(order_id: str, error: str = None):
-    """Reset klaim pengiriman yang gagal agar bisa dicoba ulang."""
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                """UPDATE orders
-                   SET sent_link=NULL, delivery_status='failed', delivery_error=%s
-                   WHERE order_id=%s""",
-                (error, order_id)
-            )
 
 @async_wrap
 def get_completed_no_link_orders(user_id: int) -> list:
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute(
-                """SELECT * FROM orders
-                   WHERE user_id=%s AND status='completed'
-                   AND (
-                        delivery_status IS NULL
-                        OR delivery_status IN ('not_sent', 'failed', 'held')
-                        OR sent_link IS NULL
-                        OR sent_link=''
-                   )
-                   ORDER BY id ASC""",
-                (user_id,)
-            )
-            return [dict(r) for r in c.fetchall()]
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            f"""SELECT * FROM orders
+                WHERE user_id=%s AND status='completed'
+                  AND COALESCE(delivery_status, 'not_sent') IN ('not_sent', 'held')
+                  AND NOT {order_delivery.GRANTED}
+                ORDER BY id ASC""", (user_id,)
+        )
+        return [dict(row) for row in cursor]
 
-@async_wrap
-def atomic_claim_for_delivery(order_id: str) -> bool:
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute("""UPDATE orders
-                SET sent_link='pending', delivery_status='pending', delivery_error=NULL
-                WHERE order_id=%s AND status='completed'
-                  AND COALESCE(delivery_status, 'not_sent') IN ('not_sent', 'failed', 'held')
-                  AND COALESCE(sent_link, '')=''""", (order_id,))
-            return c.rowcount > 0
+
+@async_wrap_admin
+def _delivery_recovery_batch(after_id):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        order_delivery.stale_dispatches(cursor)
+        cursor.execute(
+            f"""SELECT o.* FROM orders o LEFT JOIN products p ON p.paket_id=o.paket_id
+                WHERE o.id>%s AND o.order_id IS NOT NULL AND o.user_id IS NOT NULL
+                  AND o.status='completed' AND
+                (
+                  (o.delivery_status='uncertain' AND NOT o.delivery_review_notified)
+                  OR (NOT {order_delivery.GRANTED}
+                      AND (o.payment_verified_at IS NOT NULL OR
+                           (o.provider_transaction_id IS NOT NULL AND o.harga_dibayar>0
+                            AND o.provider_status IN ('paid','settlement','success','completed')))
+                      AND (
+                         COALESCE(o.delivery_status,'not_sent')='not_sent'
+                         OR (o.delivery_status='preparing' AND o.delivery_updated_at < NOW() - INTERVAL '3 minutes')
+                         OR (o.delivery_status='held' AND NOT EXISTS (
+                             SELECT 1 FROM regexp_split_to_table(COALESCE(p.requires_paket_ids,''), ',') req(id)
+                             WHERE trim(req.id)<>'' AND NOT EXISTS (
+                                 SELECT 1 FROM orders r WHERE r.user_id=o.user_id AND r.paket_id=trim(req.id)
+                                 AND r.status='completed' AND
+                                 (NOT %s OR r.delivery_status='sent' OR COALESCE(r.sent_link,'') NOT IN ('','pending'))
+                             )
+                         ))
+                      )
+                  )
+                )
+                ORDER BY o.id LIMIT 30""", (after_id, PREREQUISITE_REQUIRES_DELIVERY)
+        )
+        return [dict(row) for row in cursor]
+
 
 def _save_order_sync(user_id, user_name, paket_id, order_id, harga_dibayar=0, order_changes=0,
                      payment_provider="autogopay", provider_transaction_id=None,
@@ -3765,7 +3764,7 @@ def _invalidate_admin_ids_cache():
 def _load_admin_ids_sync():
     with db_session_safe() as conn:
         with conn.cursor() as c:
-            c.execute("SELECT user_id FROM admins")
+            c.execute("SELECT user_id FROM admins UNION SELECT user_id FROM super_admins")
             return {int(r['user_id']) for r in c.fetchall()}
 
 async def _get_admin_ids_cached():
@@ -3781,7 +3780,7 @@ async def _get_admin_ids_cached():
             return _admin_ids_cache[0]
         while True:
             generation = _admin_ids_cache_generation
-            rows, used_async = await _asyncpg_fetch("SELECT user_id FROM admins")
+            rows, used_async = await _asyncpg_fetch("SELECT user_id FROM admins UNION SELECT user_id FROM super_admins")
             if used_async:
                 ids = {int(r['user_id']) for r in rows}
             else:
@@ -3836,21 +3835,102 @@ def invalidate_admin_cache(context, user_id: int = None):
     else:
         context.bot_data['_admin_cache'] = {}
 
-def is_super_admin(user_id: int) -> bool:
-    return user_id == ADMIN_ID
+@async_wrap_admin
+def _super_admin_grant(user_id):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT grant_id FROM super_admins WHERE user_id=%s", (user_id,))
+        row = cursor.fetchone()
+        return row['grant_id'] if row else None
+
+
+async def is_super_admin(user_id):
+    return user_id == ADMIN_ID or bool(await _super_admin_grant(user_id))
+
+
+@async_wrap_admin
+def _list_super_admins():
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT user_id FROM super_admins WHERE user_id<>%s ORDER BY added_at, user_id", (ADMIN_ID,))
+        return [row['user_id'] for row in cursor]
+
+
+@async_wrap_admin
+def _change_super_admin(actor_id, user_id, remove=False):
+    if user_id == ADMIN_ID or not 0 < user_id < 2 ** 52:
+        return None
+    with db_session_safe() as conn, conn, conn.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(726113002)")
+        if actor_id != ADMIN_ID:
+            cursor.execute("SELECT 1 FROM super_admins WHERE user_id=%s", (actor_id,))
+            if not cursor.fetchone():
+                return None
+        if remove:
+            cursor.execute("DELETE FROM super_admins WHERE user_id=%s RETURNING grant_id", (user_id,))
+        else:
+            cursor.execute(
+                """INSERT INTO super_admins(user_id, added_by, grant_id) VALUES (%s,%s,%s)
+                   ON CONFLICT (user_id) DO NOTHING RETURNING grant_id""",
+                (user_id, actor_id, uuid.uuid4().hex),
+            )
+        row = cursor.fetchone()
+        if remove and row:
+            cursor.execute("INSERT INTO monitor_grant_revocations(grant_id) VALUES (%s)", (row['grant_id'],))
+        return row['grant_id'] if row else None
+
+
+@async_wrap_admin
+def _monitor_grant_revocations(completed=None):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        if completed:
+            cursor.execute("DELETE FROM monitor_grant_revocations WHERE grant_id=%s", (completed,))
+            return
+        cursor.execute("DELETE FROM monitor_grant_revocations WHERE created_at < NOW() - INTERVAL '15 minutes'")
+        cursor.execute("SELECT grant_id FROM monitor_grant_revocations ORDER BY created_at LIMIT 20")
+        return [row['grant_id'] for row in cursor]
+
+
+_monitor_revocation_lock = asyncio.Lock()
+
+
+async def _flush_monitor_grant_revocations():
+    async with _monitor_revocation_lock:
+        for grant_id in await _monitor_grant_revocations():
+            response = await _account_monitor.client.call("enroll_revoke_grant", grant=grant_id)
+            if response.get("ok"):
+                await _monitor_grant_revocations(grant_id)
+
+
+async def _monitor_grant_revocation_loop():
+    while True:
+        try:
+            await _flush_monitor_grant_revocations()
+        except Exception as exc:
+            logger.info("[MONITOR] Sinkronisasi pencabutan akses tertunda (%s)", type(exc).__name__)
+        await asyncio.sleep(15)
+
+
+def _private_actor(update):
+    user, chat = getattr(update, "effective_user", None), getattr(update, "effective_chat", None)
+    return bool(user and chat and getattr(chat, "type", None) == 'private'
+                and getattr(chat, "id", None) == user.id)
+
 
 def admin_callback(handler):
     @functools.wraps(handler)
     async def guarded(update, context, *args, **kwargs):
         user = getattr(update, 'effective_user', None)
-        if user is None or not await is_admin(user.id, context):
+        private = _private_actor(update)
+        if not private or not await is_admin(user.id, context):
             query = getattr(update, 'callback_query', None)
             if query is not None:
                 try:
-                    await query.answer("⛔ Akses ditolak.", show_alert=True)
+                    text = "⛔ Akses ditolak." if private else "Buka /admin di chat pribadi bot."
+                    await query.answer(text, show_alert=True)
                 except telegram.error.TelegramError:
                     pass
             return
+        if _account_monitor is not None:
+            _account_monitor.leave(user.id)
         with emoji_scope('admin'):
             return await handler(update, context, *args, **kwargs)
     return guarded
@@ -3934,28 +4014,69 @@ def _build_buyer_access_keyboard(group_link: str, link: str, *, extra_rows=None)
 
 # =================== GENERATE GROUP LINK ===================
 
-async def generate_group_link(bot, paket, order_id):
-    group_id = paket.get('group_chat_id')
-    if not group_id:
-        return None
-    try:
-        chat_id = int(group_id) if str(group_id).lstrip('-').isdigit() else group_id
-        nama_link = f"Order-{order_id}"[:32]
-        link = await bot.create_chat_invite_link(
-            chat_id=chat_id,
-            name=nama_link,
-            creates_join_request=True,
-        )
-        return link.invite_link
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.error(f"[LINK] Gagal bikin link grup {group_id}: {e}")
-        return None
+class AccessDeliveryError(Exception):
+    """An access failure that happened before Telegram message delivery."""
 
-async def get_product_link(bot, paket, order_id):
-    group_link = await generate_group_link(bot, paket, order_id)
-    return group_link or (paket.get("link") or DEFAULT_LINK)
+
+async def generate_group_link(bot, paket, order_id):
+    raw_chat = str(paket.get('group_chat_id') or '').strip()
+    if not raw_chat:
+        return None
+    if re.fullmatch(r'-[1-9][0-9]{0,17}', raw_chat):
+        chat_id = int(raw_chat)
+    elif re.fullmatch(r'@[A-Za-z][A-Za-z0-9_]{2,31}', raw_chat):
+        chat_id = raw_chat
+    else:
+        raise AccessDeliveryError("Group/Channel ID tidak valid.")
+    try:
+        chat = await bot.get_chat(chat_id)
+        if chat.type not in ('group', 'supergroup', 'channel'):
+            raise AccessDeliveryError("Tujuan akses harus berupa grup atau channel.")
+        member = await bot.get_chat_member(chat.id, bot.id)
+        if member.status != 'creator' and not (
+            member.status == 'administrator' and getattr(member, 'can_invite_users', False)
+        ):
+            raise AccessDeliveryError("Bot perlu izin Undang Pengguna di grup/channel tujuan.")
+        invite = await bot.create_chat_invite_link(
+            chat_id=chat.id, name=f"Order-{order_id}"[:32], creates_join_request=True,
+        )
+    except telegram.error.TelegramError as exc:
+        raise AccessDeliveryError("Undangan tidak bisa dibuat. Periksa Group/Channel ID dan izin bot.") from exc
+    if not _buyer_access_url(invite.invite_link) or invite.is_revoked:
+        raise AccessDeliveryError("Telegram tidak mengembalikan undangan yang dapat dipakai.")
+    return invite.invite_link
+
+
+async def _resolve_product_access(bot, product, order_id):
+    if not product:
+        raise AccessDeliveryError("Konfigurasi produk tidak ditemukan.")
+    group_link = await generate_group_link(bot, product, order_id)
+    if group_link:
+        return group_link, group_link
+    if product.get('group_chat_id'):
+        raise AccessDeliveryError("Undangan grup/channel belum tersedia.")
+    try:
+        link = _buyer_access_url(product.get('link'))
+    except ValueError:
+        link = None
+    if not link or link.rstrip('/').lower() == DEFAULT_LINK.rstrip('/').lower():
+        raise AccessDeliveryError("Link statis produk belum dikonfigurasi.")
+    return None, link
+
+
+async def _paid_access_missing(order, user_id, product, *, manual=False):
+    if not order or order.get('status') != 'completed' or order.get('user_id', user_id) != user_id:
+        raise AccessDeliveryError("Pembelian tidak ditemukan atau belum lunas.")
+    if not product:
+        raise AccessDeliveryError("Konfigurasi produk tidak ditemukan.")
+    if manual or _previously_granted(order):
+        return []
+    return await check_prerequisites_sync(user_id, product.get('requires_paket_ids') or '')
+
+
+def _previously_granted(order):
+    return order.get('delivery_status') == 'sent' or order.get('sent_link') not in (None, '', 'pending')
+
 
 # =================== MAINTENANCE ===================
 
@@ -4057,6 +4178,9 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         'failed': '⚠️ Gagal dikirim',
         'pending': '⏳ Sedang diproses',
         'not_sent': '—',
+        'preparing': '⏳ Menyiapkan akses',
+        'dispatching': '⏳ Sedang mengirim',
+        'uncertain': '⚠️ Perlu konfirmasi buyer',
         None: '—',
     }
     amount = order.get('harga_dibayar') or paket.get('harga', 0)
@@ -4072,6 +4196,9 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         f"🧾 Order   : <code>{esc(order.get('order_id', '-'))}</code>\n"
         f"🕒 Waktu   : {_compact_waktu(order.get('waktu', '-'))}"
     )
+
+    if order.get('delivery_error'):
+        text += f"\n📝 {esc(order['delivery_error'][:300])}"
 
     requires_str = paket.get('requires_paket_ids') or ''
     if requires_str:
@@ -4530,60 +4657,28 @@ async def _send_single_cooldown_notice(update: Update, context: ContextTypes.DEF
         simpan_msg_user(context, user_id, msg.message_id)
         await hapus_msg_user_lama(context, user_id, keep_last=1)
 
-@emoji_surface('access')
-async def kirim_link_ke_buyer(context, user_id, paket, order_id, amount):
-    group_link = await generate_group_link(context.bot, paket, order_id)
-    link = group_link or (paket.get("link") or DEFAULT_LINK)
-
-    msg = await context.bot.send_message(
-        chat_id=user_id,
-        text=_build_buyer_access_text(paket, amount, group_link, link),
-        parse_mode="HTML",
-        reply_markup=_build_buyer_access_keyboard(
-            group_link, link,
-            extra_rows=[[
-                styled_button(
-                    "💬 Chat Admin", style="primary",
-                    url=await get_setting('link_admin', ADMIN_URL)
-                )
-            ]]
-        ),
-        protect_content=True,
-    )
-    simpan_msg_user(context, user_id, msg.message_id)
-    await hapus_msg_user_lama(context, user_id, keep_last=2)
-    return link
-
 # =================== AUTOGOPAY WEBHOOK SERVER ===================
 
-async def _process_autogopay_settlement(order: dict, paid_amount: int):
-    """Proses delivery di luar response webhook agar callback dibalas cepat."""
-    try:
-        # Poller berhenti setelah membaca status completed. Jangan membatalkan
-        # task berdasarkan user_id di sini: buyer mungkin sudah punya order lain.
-        paket = await get_product(order["paket_id"])
-        await _handle_payment_success(
-            _current_bot,
-            order["order_id"],
-            order["paket_id"],
-            order["user_id"],
-            order.get("user_name", "User"),
-            paid_amount,
-            {
-                "amount": paid_amount,
-                "status": "completed",
-                "provider_status": "settlement",
-            },
-            paket=paket,
-        )
-        logger.info(f"[AUTOGOPAY WEBHOOK] Settlement diproses: {order['order_id']}")
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        logger.error(
-            f"[AUTOGOPAY WEBHOOK] Gagal memproses settlement {order.get('order_id')}: {e}",
-            exc_info=True,
-        )
+async def _apply_payment_evidence(order, amount, status, *, bot, expected_status="waiting"):
+    saved = await _order_transition(order_delivery.settle, order['order_id'], amount, status, expected_status=expected_status)
+    if not saved:
+        return False
+    _invalidate_order_caches(saved['user_id'])
+    if saved['status'] == 'completed':
+        if bot is not None:
+            spawn_background(_process_completed_order_delivery(
+                bot, saved['order_id'], saved['paket_id'], saved['user_id'],
+                saved.get('user_name') or 'User', amount
+            ), name=f"deliver-{saved['order_id']}")
+    elif bot is not None:
+        spawn_background(kirim_notif(
+            bot,
+            "⚠️ <b>DANA MASUK PADA ORDER NON-AKTIF</b>\n"
+            f"Order: <code>{esc(saved['order_id'])}</code>\n"
+            f"Nominal: {format_harga(amount)}\n"
+            "Periksa pembayaran ini secara manual."
+        ), name=f"late-payment-{saved['order_id']}")
+    return saved['status'] == 'completed'
 
 
 async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Response:
@@ -4640,7 +4735,7 @@ async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Respons
         # transaction status settlement seperti GoPay.
         if transaction.get("paid") is True or _safe_int(transaction.get("order_status"), 0) == 1:
             provider_status = "success"
-    paid_amount = _safe_int(transaction.get("amount"), -1)
+    paid_amount = _payment_amount(transaction.get("amount"))
 
     if not transaction_ids:
         return aio_web.Response(status=400, text="missing transaction id")
@@ -4667,6 +4762,8 @@ async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Respons
         or transaction.get("paid") is True
         or _safe_int(transaction.get("order_status"), 0) == 1
     )
+    if normalize_autogopay_status(provider_status) in {'cancelled', 'expired'}:
+        is_paid = False
     if expected_provider == "shopeepay":
         if "paid" in transaction and transaction.get("paid") is not True:
             is_paid = False
@@ -4684,28 +4781,13 @@ async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Respons
         )
         return aio_web.Response(status=400, text="amount mismatch")
 
-    await update_order_provider_status(order["order_id"], provider_status)
+    try:
+        await _apply_payment_evidence(order, paid_amount, provider_status or "paid", bot=_current_bot)
+        _record_gateway_observation("Webhook", True)
+    except (psycopg2.Error, psycopg2.pool.PoolError):
+        logger.warning("[PAYMENT] Bukti settlement belum tersimpan")
+        return aio_web.Response(status=503, text="settlement temporarily unavailable")
 
-    if order.get("status") != "waiting":
-        if order.get("status") != "completed":
-            logger.error("[PAYMENT] Dana masuk pada order non-aktif: %s", order["order_id"])
-            if _current_bot and normalize_autogopay_status(order.get("provider_status")) != "completed":
-                spawn_background(kirim_notif(
-                    _current_bot,
-                    "⚠️ <b>DANA MASUK PADA ORDER NON-AKTIF</b>\n"
-                    f"Order: <code>{esc(order['order_id'])}</code>\n"
-                    f"Provider: {esc(expected_provider)}\n"
-                    f"Nominal: {format_harga(paid_amount)}\n"
-                    "Periksa pembayaran ini secara manual; link tidak dikirim otomatis."
-                ), name=f"late-payment-{order['order_id']}")
-        return aio_web.json_response({"success": True, "already_processed": True})
-
-    if not _current_bot:
-        logger.error(f"[AUTOGOPAY WEBHOOK] Bot belum siap: {order['order_id']}")
-        return aio_web.Response(status=503, text="bot not ready")
-
-    # AutoGoPay meminta HTTP 200 maksimal 10 detik. Delivery Telegram dilakukan async.
-    spawn_background(_process_autogopay_settlement(order, paid_amount), name=f"settlement-{order.get('order_id')}")
     return aio_web.json_response({"success": True})
 
 
@@ -4720,13 +4802,15 @@ def _db_ping_sync():
             row = c.fetchone()
             return bool(row and row.get('ok') == 1)
 
+async def _probe_database():
+    if _async_db_pool is not None:
+        return await _async_db_pool.fetchval("SELECT 1") == 1
+    return await run_db(_db_ping_sync)
+
+
 async def _readiness_handler(request):
     try:
-        if _async_db_pool is not None:
-            value = await asyncio.wait_for(_async_db_pool.fetchval("SELECT 1"), timeout=2.0)
-            db_ok = value == 1
-        else:
-            db_ok = await asyncio.wait_for(run_db(_db_ping_sync), timeout=2.0)
+        db_ok = await asyncio.wait_for(_probe_database(), timeout=2)
     except Exception:
         db_ok = False
     payload = {
@@ -4797,15 +4881,21 @@ async def _prewarm_hot_settings():
 
 async def _post_init_warmup(application: Application):
     """Warmup non-kritis dipisahkan agar polling bisa menerima /start lebih cepat."""
-    waiting_orders, all_products, _, _ = await asyncio.gather(
-        get_all_waiting(force=True),
-        get_all_products(),
+    results = await asyncio.gather(
+        _restore_waiting_payments(application.bot),
         _prewarm_hot_settings(),
         _get_admin_ids_cached(),
+        _configure_bot_commands(application.bot),
+        return_exceptions=True,
     )
+    for result in results:
+        if isinstance(result, Exception):
+            logger.warning("[POST_INIT] Warmup gagal (%s)", type(result).__name__)
 
+
+async def _configure_bot_commands(bot):
     await asyncio.gather(
-        application.bot.set_my_commands(
+        bot.set_my_commands(
             [
                 BotCommand("start",   "Buka toko"),
                 BotCommand("help",    "Bantuan penggunaan bot"),
@@ -4814,7 +4904,7 @@ async def _post_init_warmup(application: Application):
             ],
             scope=BotCommandScopeDefault()
         ),
-        application.bot.set_my_commands(
+        bot.set_my_commands(
             [
                 BotCommand("start", "Buka toko"),
                 BotCommand("help", "Bantuan"),
@@ -4825,14 +4915,24 @@ async def _post_init_warmup(application: Application):
         ),
     )
 
+
+async def _restore_waiting_payments(bot):
+    delay = 5
+    while True:
+        try:
+            waiting_orders = await get_all_waiting(force=True)
+            all_products = await get_all_products()
+            break
+        except (psycopg2.Error, psycopg2.pool.PoolError):
+            logger.warning("[PAYMENT] Pemulihan monitoring menunggu database")
+            await asyncio.sleep(delay)
+            delay = min(60, delay * 2)
     products_by_id = {p['paket_id']: p for p in all_products}
     if waiting_orders:
         logger.info(f"[POST_INIT] Menemukan {len(waiting_orders)} order aktif, memulihkan monitoring pembayaran...")
         for order in waiting_orders:
             paket = products_by_id.get(order['paket_id'])
-            if not paket:
-                continue
-            recovery_amount = order.get('harga_dibayar') or paket['harga']
+            recovery_amount = order.get('harga_dibayar') or (paket or {}).get('harga', 0)
             fallback_timeout = AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS
             expiry_dt = parse_provider_datetime(order.get('payment_expires_at'))
             if expiry_dt is not None:
@@ -4852,7 +4952,7 @@ async def _post_init_warmup(application: Application):
             else:
                 recovery_timeout = 60
             _start_payment_task(
-                application.bot,
+                bot,
                 order_id=order['order_id'],
                 paket_id=order['paket_id'],
                 user_id=order['user_id'],
@@ -4962,10 +5062,12 @@ async def post_init(application: Application):
     spawn_background(_claim_free.reconciliation_loop(application.bot), name="claim-free-reconciliation")
     if _account_monitor is not None:
         _account_monitor.start(application.bot)
+        spawn_background(_monitor_grant_revocation_loop(), name="monitor-revocations")
 
     spawn_background(_auto_backup_loop(), name="auto-backup-loop")
     spawn_background(_buyer_reminder_loop(_current_bot), name="buyer-reminder-loop")
     spawn_background(_cleanup_cooldowns_loop(), name="cooldown-cleanup-loop")
+    spawn_background(_delivery_recovery_loop(application.bot), name="delivery-recovery")
     spawn_background(_event_loop_lag_monitor(), name="event-loop-lag-monitor")
     spawn_background(_latency_reporter_loop(), name="latency-reporter-loop")
     spawn_background(_start_webhook_server(), name="webhook-server")
@@ -5169,7 +5271,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @emoji_surface('admin')
 async def cmd_emojiid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Tampilkan custom_emoji_id dari emoji pada command atau pesan yang dibalas."""
-    if not await is_admin(update.effective_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.effective_user.id, context):
         return
 
     messages = [update.effective_message]
@@ -6214,9 +6316,7 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
 
             if trans.get('status') == 'completed':
                 logger.info(f"[PAYMENT POLL] Settlement terdeteksi: {order_id}")
-                spawn_background(_handle_payment_success(
-                    bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket
-                ), name=f"poll-settlement-{order_id}")
+                await _handle_payment_success(bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket)
                 return
 
         row = await _check_order_status(order_id)
@@ -6227,14 +6327,20 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
             trans = await _autogopay_get_shopeepay_status(transaction_id, amount)
         else:
             trans = await _autogopay_get_status(transaction_id, amount)
-        if trans:
-            current_provider_status = str(trans.get("provider_status") or "").lower()
-            if current_provider_status and current_provider_status != last_provider_status:
-                await update_order_provider_status(order_id, current_provider_status)
-        if trans and trans.get('status') == 'completed':
-            spawn_background(_handle_payment_success(
-                bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket
-            ), name=f"poll-settlement-{order_id}")
+        outage_delay = 20
+        while trans is None:
+            await asyncio.sleep(outage_delay)
+            row = await _check_order_status(order_id)
+            if not row or row['status'] != 'waiting':
+                return
+            status_check = _autogopay_get_shopeepay_status if payment_provider == "shopeepay" else _autogopay_get_status
+            trans = await status_check(transaction_id, amount)
+            outage_delay = min(outage_delay * 2, 120)
+        current_provider_status = str(trans.get("provider_status") or "").lower()
+        if current_provider_status and current_provider_status != last_provider_status:
+            await update_order_provider_status(order_id, current_provider_status)
+        if trans.get('status') == 'completed':
+            await _handle_payment_success(bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket)
             return
 
         if await update_order_status(order_id, 'expired') is None:
@@ -6350,59 +6456,58 @@ async def _replace_admin_order_status(bot, order_id: str, text: str, reply_marku
         await set_admin_msg_id(order_id, msg_id)
     return msg_id
 
+_DELIVERY_STATES = {
+    'sent': '✅ Link terkirim', 'held': '⏸️ Menunggu syarat',
+    'failed': '⚠️ Pengiriman gagal', 'preparing': '⏳ Menyiapkan akses',
+    'dispatching': '⏳ Sedang mengirim', 'pending': '⏳ Sedang diproses',
+    'uncertain': '⚠️ Belum terkonfirmasi', 'not_sent': '⏳ Menunggu pengiriman',
+}
+
+
 @emoji_surface('delivery_alert')
-async def _send_delivery_failed_alert(bot, order_id: str, user_id: int, user_name: str, paket: dict, error: Exception):
+async def _delivery_alert(bot, order, detail, *, uncertain=False):
+    order_id = order['order_id']
+    if uncertain and not await _order_transition(order_delivery.mark_review_notified, order_id):
+        return
     try:
         await bot.send_message(
             chat_id=ADMIN_ID,
-            text=(
-                "🚨 <b>ALERT: GAGAL KIRIM LINK</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"👤 Buyer : {tg_user_link(user_id, user_name)}\n"
-                f"ID      : <code>{esc(user_id)}</code>\n"
-                f"📦 Paket : {esc(product_badge(paket, paket.get('emoji','📦')))} {esc(paket.get('nama','Produk'))}\n"
-                f"🔖 Order : <code>{esc(order_id)}</code>\n\n"
-                "Order sudah lunas, tapi bot gagal mengirim link. Kirim manual secepatnya."
-            ),
-            parse_mode="HTML"
+            text=(f"⚠️ <b>STATUS PENGIRIMAN AKSES</b>\n"
+                  f"Order <code>{esc(order_id)}</code> · Lunas\n"
+                  f"Buyer {tg_user_link(order['user_id'], order.get('user_name'))}\n"
+                  f"{esc(detail)}"),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                "Periksa Pengiriman", callback_data=f"dl|review|{order_id}")]]) if uncertain else
+                _admin_prereq_action_keyboard(order_id),
         )
-    except Exception as ex:
-        logger.error(f"Gagal kirim emergency alert ke admin: {ex}")
+    except telegram.error.TelegramError as exc:
+        logger.warning("[DELIVERY] Notifikasi admin gagal (%s)", type(exc).__name__)
+
 
 @emoji_surface('access')
-async def _send_buyer_product_link(bot, user_id: int, order_id: str, paket: dict, paid_amount: int, title: str) -> tuple:
-    group_link = await generate_group_link(bot, paket, order_id)
-    link = group_link or (paket.get("link") or DEFAULT_LINK)
+async def _send_buyer_product_link(bot, user_id, order_id, paket, paid_amount, title, *,
+                                  resolved=None, resend=False):
+    group_link, link = resolved or await _resolve_product_access(bot, paket, order_id)
     buyer_title = (
-        "🔓 <b>AKSES PRODUK TERBUKA</b>"
-        if "AKSES PRODUK TERBUKA" in title
+        "🔄 <b>LINK PRODUK TERBARU</b>" if resend
+        else "🔓 <b>AKSES PRODUK TERBUKA</b>" if "AKSES PRODUK TERBUKA" in title
         else "🎉 <b>PEMBELIAN BERHASIL!</b>"
     )
-
-    msg = await telegram_send_rate_retry(
+    message = await telegram_send_rate_retry(
         lambda: bot.send_message(
-            chat_id=user_id,
-            text=_build_buyer_access_text(
-                paket, paid_amount, group_link, link, title=buyer_title
-            ),
-            parse_mode="HTML",
-            reply_markup=_build_buyer_access_keyboard(group_link, link),
-            protect_content=True,
+            chat_id=user_id, text=_build_buyer_access_text(paket, paid_amount, group_link, link, title=buyer_title),
+            parse_mode="HTML", protect_content=True,
+            reply_markup=(_resend_menu_keyboard(link, group_link) if resend
+                          else _build_buyer_access_keyboard(group_link, link)),
         ),
         label=f"kirim link buyer {order_id}",
     )
-    if msg and getattr(msg, 'message_id', None):
-        try:
-            await set_buyer_msg_id(order_id, msg.message_id)
-        except Exception as exc:
-            # ID hanya dipakai untuk cleanup/dedup; jangan menganggap delivery gagal
-            # jika link sudah berhasil diterima buyer.
-            logger.warning(f"[DELIVERY] Gagal menyimpan buyer_msg_id {order_id}: {exc}")
-    return link, bool(group_link)
+    return message
+
 
 @emoji_surface('requirements')
 async def _send_prereq_hold_message(bot, user_id: int, order_id: str, paket: dict, paid_amount: int, progress: dict):
-    await mark_delivery_held(order_id, 'Syarat belum terpenuhi')
     product_name = f"{product_badge(paket, paket.get('emoji','📦'))} {paket.get('nama','Produk')}"
     prerequisite_text = "\n".join(progress['lines'])
     msg = await bot.send_message(
@@ -6424,12 +6529,7 @@ async def _send_prereq_hold_message(bot, user_id: int, order_id: str, paket: dic
         reply_markup=InlineKeyboardMarkup(progress['buttons']) if progress['buttons'] else None,
         protect_content=True,
     )
-    # Simpan ID pesan hold agar update berikutnya mengedit pesan yang sama,
-    # bukan mengirim pesan baru yang menumpuk di chat buyer.
-    try:
-        await set_buyer_msg_id(order_id, msg.message_id)
-    except Exception as exc:
-        logger.warning(f"[PREREQ] Gagal menyimpan buyer_msg_id {order_id}: {exc}")
+    return msg.message_id
 
 
 def _format_buyer_prereq_update(parent_label: str, parent_name: str, progress: dict) -> str:
@@ -6541,329 +6641,300 @@ async def _notify_parent_prereq_progress(bot, user_id: int, user_name: str, pare
         _format_buyer_prereq_complete(parent_label, parent_name, progress),
     )
 
-async def _retain_delivery_result(order_id, link):
-    # Retrying this UPDATE is idempotent; sending the Telegram message again is not.
+async def _finish_delivery(order_id, token, status, **fields):
     for attempt in range(3):
         try:
-            await set_sent_link(order_id, link)
-            return
+            return await _order_transition(order_delivery.finish, order_id, token, status, **fields)
         except (psycopg2.OperationalError, psycopg2.InterfaceError):
             if attempt == 2:
                 raise
             await asyncio.sleep(0.15 * (2 ** attempt))
 
 
-async def _record_delivery_failure(order_id, error, *, sent=False):
-    if not sent and isinstance(error, (telegram.error.BadRequest, telegram.error.Forbidden)):
-        await reset_delivery_claim(order_id, type(error).__name__)
-    else:
-        # Timeout or post-send DB error: leave the claim locked for manual reconciliation.
-        await set_delivery_status(order_id, 'pending',
-                                  'Hasil pengiriman belum pasti; periksa manual: ' + type(error).__name__)
+async def _deliver_paid_access(bot, order, product, *, mode='automatic', title=""):
+    order_id, user_id = order['order_id'], order['user_id']
+    token = await _order_transition(order_delivery.claim, order_id, user_id, mode)
+    if not token:
+        fresh = await get_order_by_id(order_id)
+        status = (fresh or {}).get('delivery_status')
+        if status == 'uncertain':
+            return 'busy', "Pengiriman sebelumnya belum terkonfirmasi. Hubungi admin untuk diperiksa."
+        return 'busy', "Akses sudah dikirim atau sedang diproses. Tunggu sebentar sebelum mencoba lagi."
 
-
-async def _process_completed_order_delivery(bot, order_id: str, paket_id: str, user_id: int,
-                                            user_name: str, paid_amount: int,
-                                            source_title: str = "✅ <b>PEMBAYARAN BERHASIL</b>",
-                                            paket: dict = None):
-    # Publish on verified payment, including held prerequisite orders. The SQL
-    # claim still checks completed and keeps publication at most once per order.
-    spawn_background(_publish_public_testimonial(bot, order_id), name=f'public-testi-{order_id}')
-    # Cleanup QR tidak boleh menahan pengiriman akses buyer.
-    spawn_background(
-        hapus_qris_buyer_lama(bot, order_id, user_id),
-        name=f"cleanup-paid-qr-{order_id}"
-    )
-    paket = copy.deepcopy(paket) if paket else await get_product(paket_id)
-    paket = paket or {
-        "emoji": "📦", "nama": "Produk", "harga": paid_amount, "link": DEFAULT_LINK,
-        "requires_paket_ids": ""
-    }
-    paid_amount = paid_amount or paket.get('harga', 0)
-
-    requires_str = paket.get("requires_paket_ids") or ""
-    if requires_str:
-        progress = await _build_prereq_progress(user_id, requires_str, parent_order_id=order_id)
-        if progress['missing']:
-            try:
-                await _send_prereq_hold_message(bot, user_id, order_id, paket, paid_amount, progress)
-            except Exception as e:
-                logger.error(f"[PAYMENT] Gagal kirim notif prereq ke buyer {user_id}: {e}")
-                await set_delivery_status(order_id, 'failed', str(e)[:500])
-
-            extra_prereq = (
-                f"🔐 Link {esc(paket.get('nama','Produk'))} ditahan\n"
-                f"📋 Syarat  : {progress['fulfilled_count']}/{progress['total_count']} terpenuhi\n\n"
-                f"{progress['text']}"
-            )
-            spawn_background(
-                _replace_admin_order_status(
-                    bot,
-                    order_id,
-                    _format_order_notif(
-                        source_title, user_name, user_id, paket, order_id,
-                        amount=paid_amount, extra=extra_prereq
-                    ),
-                    reply_markup=_admin_prereq_action_keyboard(order_id)
-                ),
-                name=f"paid-prereq-admin-{order_id}"
-            )
-            return
-
-    claimed = await atomic_claim_for_delivery(order_id)
-    if not claimed:
-        logger.debug(f"[DELIVERY] Order {order_id} sudah diklaim/terkirim, skip delivery duplikat.")
-        return
-
-    link = None
-    message_sent = False
+    dispatching = False
+    amount = order.get('harga_dibayar') or (product or {}).get('harga', 0)
     try:
-        # Ini critical path: akses buyer dikirim sebelum cleanup/notif admin.
-        link, _ = await _send_buyer_product_link(bot, user_id, order_id, paket, paid_amount, source_title)
-        message_sent = True
-        await _retain_delivery_result(order_id, link)
-        kirim_berhasil = True
-    except Exception as e:
-        kirim_berhasil = False
-        logger.error(f"[PAYMENT] Gagal kirim link ke buyer {user_id}: {e}")
-        await _record_delivery_failure(order_id, e, sent=message_sent)
-        spawn_background(
-            _send_delivery_failed_alert(bot, order_id, user_id, user_name, paket, e),
-            name=f"delivery-failed-alert-{order_id}"
+        if await is_banned(user_id):
+            raise AccessDeliveryError("Akses buyer dibatasi. Hubungi admin.")
+        missing = await _paid_access_missing(order, user_id, product, manual=mode == 'manual')
+        if missing:
+            notice_id = None
+            if mode == 'automatic' and order.get('delivery_status') != 'held':
+                progress = await _build_prereq_progress(user_id, product['requires_paket_ids'], order_id)
+                if progress['missing'] and await _order_transition(order_delivery.claim_hold_notice, order_id, token):
+                    try:
+                        notice_id = await _send_prereq_hold_message(bot, user_id, order_id, product, amount, progress)
+                    except telegram.error.TelegramError:
+                        logger.info("[DELIVERY] Pesan syarat tidak tersedia untuk %s", order_id)
+            await _finish_delivery(order_id, token, 'held', message_id=notice_id)
+            if notice_id and order.get('buyer_msg_id') and notice_id != order['buyer_msg_id']:
+                await _safe_delete_chat_message(bot, user_id, order['buyer_msg_id'], "pesan order lama")
+            return 'held', "Syarat paket belum lengkap. Selesaikan syarat pembelian atau hubungi admin."
+
+        resolved = await _resolve_product_access(bot, product, order_id)
+        if not await _order_transition(order_delivery.dispatch, order_id, token, product, resolved[1]):
+            await _finish_delivery(order_id, token, 'not_sent')
+            return 'busy', "Konfigurasi produk berubah saat diproses. Coba kembali sebentar."
+        dispatching = True
+        async with asyncio.timeout(60):
+            message = await _send_buyer_product_link(
+                bot, user_id, order_id, product, amount, title, resolved=resolved, resend=mode == 'resend'
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        known_failure = not dispatching or isinstance(
+            exc, (telegram.error.BadRequest, telegram.error.Forbidden, telegram.error.RetryAfter)
+        )
+        result = 'failed' if known_failure else 'uncertain'
+        detail = (
+            str(exc) if isinstance(exc, AccessDeliveryError)
+            else "Telegram menolak pengiriman. Periksa akses chat buyer." if known_failure
+            else "Telegram belum mengonfirmasi hasil pengiriman. Periksa dengan buyer sebelum mengirim ulang."
+        )
+        await _finish_delivery(order_id, token, result, error=detail)
+        if result == 'uncertain' or mode == 'automatic':
+            await _delivery_alert(bot, order, detail, uncertain=result == 'uncertain')
+        if mode == 'automatic':
+            try:
+                await bot.send_message(
+                    chat_id=user_id, protect_content=True,
+                    text="Pembayaranmu sudah diterima. Akses masih perlu diperiksa. Hubungi admin jika link belum muncul.",
+                )
+            except telegram.error.TelegramError:
+                pass
+        return result, detail
+
+    try:
+        saved = await _finish_delivery(order_id, token, 'sent', message_id=message.message_id)
+    except (psycopg2.Error, psycopg2.pool.PoolError):
+        saved = False
+    if not saved:
+        logger.warning("[DELIVERY] Telegram mengonfirmasi %s, status DB perlu diperiksa", order_id)
+        return 'uncertain', "Akses dikirim. Status pesanan sedang diperiksa."
+
+    old_notice = order.get('buyer_msg_id')
+    if old_notice and old_notice != message.message_id and mode != 'resend':
+        await _safe_delete_chat_message(bot, user_id, old_notice, "pesan order lama")
+    return 'sent', "Link terkirim."
+
+
+async def _process_completed_order_delivery(bot, order_id, paket_id, user_id, user_name, paid_amount,
+                                            source_title="✅ <b>PEMBAYARAN BERHASIL</b>", paket=None,
+                                            *, cascade=True):
+    order = await get_order_by_id(order_id)
+    if not order or order['status'] != 'completed':
+        return
+    product = await get_resend_product(order['paket_id'])
+    status, detail = await _deliver_paid_access(bot, order, product, title=source_title)
+    if status == 'busy':
+        return
+    spawn_background(_publish_public_testimonial(bot, order_id), name=f'public-testi-{order_id}')
+    async def notify_admin_order():
+        if status in ('failed', 'uncertain') and not await get_setting('notif_channel_id'):
+            await hapus_notif_lama(bot, order_id)
+            return
+        label = _DELIVERY_STATES[status]
+        if status in ('failed', 'uncertain'):
+            label += f" · {esc(detail)}"
+        await _replace_admin_order_status(
+            bot, order_id, _format_order_notif(
+                source_title, user_name, user_id, product or {'nama': paket_id}, order_id,
+                amount=paid_amount, extra=label,
+            ), reply_markup=_admin_prereq_action_keyboard(order_id) if status == 'held' else None,
         )
 
-    async def _finalize_after_buyer():
-        await hapus_notif_lama(bot, order_id)
-        extra_paid = "🔗 Link produk berhasil dikirim ✅" if kirim_berhasil else "⚠️ Link gagal dikirim — cek manual"
-        msg_id = await kirim_notif(
-            bot,
-            _format_order_notif(
-                source_title, user_name, user_id, paket, order_id,
-                amount=paid_amount, extra=extra_paid
-            )
+    spawn_background(notify_admin_order(), name=f'paid-admin-{order_id}')
+    if cascade:
+        await _auto_deliver_pending_prereq_orders(
+            bot, user_id, user_name, purchased_paket_id=paket_id, exclude_order_id=order_id
         )
-        if msg_id:
-            await set_admin_msg_id(order_id, msg_id)
-        if kirim_berhasil:
-            await _auto_deliver_pending_prereq_orders(
-                bot, user_id, user_name,
-                purchased_paket_id=paket_id,
-                exclude_order_id=order_id
-            )
 
-    # Semua pekerjaan admin/prerequisite lanjutan tidak menahan critical path buyer.
-    spawn_background(_finalize_after_buyer(), name=f"paid-finalize-{order_id}")
+
+async def _delivery_recovery_loop(bot):
+    while True:
+        cursor = 0
+        try:
+            while rows := await _delivery_recovery_batch(cursor):
+                for order in rows:
+                    cursor = order['id']
+                    try:
+                        if order['delivery_status'] == 'uncertain':
+                            await _delivery_alert(bot, order, order['delivery_error'] or
+                                                  "Hubungi buyer untuk memastikan hasil pengiriman.", uncertain=True)
+                        else:
+                            await _process_completed_order_delivery(
+                                bot, order['order_id'], order['paket_id'], order['user_id'],
+                                order.get('user_name') or 'User', order.get('harga_dibayar') or 0,
+                            )
+                    except Exception as exc:
+                        logger.warning("[DELIVERY] Pemulihan %s tertunda (%s)", order['order_id'], type(exc).__name__)
+                await asyncio.sleep(0.25)
+        except Exception as exc:
+            logger.warning("[DELIVERY] Pemulihan tertunda (%s)", type(exc).__name__)
+        await asyncio.sleep(90)
+
 
 @emoji_surface('payment_status')
-async def _handle_payment_success(bot, order_id: str, paket_id: str, user_id: int,
-                                  user_name: str, amount: int, trans: dict, paket: dict = None):
-    paid_amount = _safe_int(trans.get('amount'), -1)
-    if _safe_int(amount) <= 0 or paid_amount != _safe_int(amount):
-        logger.error("[PAYMENT] Nominal settlement ditolak untuk %s", order_id)
-        return
-    success = await mark_order_completed(order_id)
-    if not success:
-        logger.debug(f"[PAYMENT] Order ID {order_id} sudah diproses sebelumnya, skip duplikasi.")
-        return
-
-    await _process_completed_order_delivery(
-        bot, order_id, paket_id, user_id, user_name, paid_amount,
-        source_title="✅ <b>PEMBAYARAN BERHASIL</b>",
-        paket=paket,
+async def _handle_payment_success(bot, order_id, paket_id, user_id, user_name, amount, trans, paket=None):
+    paid_amount = _payment_amount(trans.get('amount'))
+    if trans.get('status') != 'completed' or _safe_int(amount) <= 0 or paid_amount != _safe_int(amount):
+        logger.warning("[PAYMENT] Bukti settlement ditolak untuk %s", order_id)
+        return False
+    return await _apply_payment_evidence(
+        {'order_id': order_id}, paid_amount, trans.get('provider_status') or 'settlement', bot=bot
     )
 
-# =================== AUTO-DELIVER PENDING PREREQ ORDERS ===================
 
-async def _auto_deliver_pending_prereq_orders(bot, user_id: int, user_name: str,
-                                              purchased_paket_id: str = None,
-                                              exclude_order_id: str = None):
-    pending = await get_completed_no_link_orders(user_id)
-    if not pending:
-        return
-
-    for order in pending:
-        pid = order['paket_id']
-        oid = order['order_id']
-        old_notice_id = order.get('buyer_msg_id')
-        if exclude_order_id and oid == exclude_order_id:
+async def _auto_deliver_pending_prereq_orders(bot, user_id, user_name, purchased_paket_id=None,
+                                             exclude_order_id=None):
+    for order in await get_completed_no_link_orders(user_id):
+        order_id = order['order_id']
+        if order_id == exclude_order_id or order.get('delivery_status') != 'held':
             continue
-
-        paket = await get_product(pid)
-        if not paket:
+        product = await get_resend_product(order['paket_id'])
+        if not product:
             continue
-
-        req_str = paket.get("requires_paket_ids") or ""
-        if not req_str:
+        progress = await _build_prereq_progress(user_id, product.get('requires_paket_ids'), order_id)
+        if purchased_paket_id not in progress['all_ids']:
             continue
-
-        progress = await _build_prereq_progress(user_id, req_str, parent_order_id=oid)
         if progress['missing']:
-            if purchased_paket_id:
-                await _notify_parent_prereq_progress(bot, user_id, user_name, order, paket, progress, purchased_paket_id)
-            continue
-
-        if purchased_paket_id:
-            await _notify_parent_prereq_progress(bot, user_id, user_name, order, paket, progress, purchased_paket_id)
-
-        claimed = await atomic_claim_for_delivery(oid)
-        if not claimed:
-            continue
-
-        link = None
-        try:
-            link, _ = await _send_buyer_product_link(
-                bot, user_id, oid, paket,
-                order.get('harga_dibayar', 0) or paket.get('harga', 0),
-                "🔓 <b>AKSES PRODUK TERBUKA</b>"
-            )
-        except Exception as e:
-            logger.error(f"[AUTO-PREREQ] Gagal kirim link ke buyer {user_id}: {e}")
-            await _record_delivery_failure(oid, e)
-            spawn_background(
-                _send_delivery_failed_alert(bot, oid, user_id, user_name, paket, e),
-                name=f"auto-prereq-failed-{oid}",
-            )
-            continue
-
-        await _retain_delivery_result(oid, link)
-        spawn_background(_publish_public_testimonial(bot, oid), name=f'public-testi-{oid}')
-        if old_notice_id:
-            await _safe_delete_chat_message(
-                bot, user_id, old_notice_id, "pesan update syarat lama"
+            await _notify_parent_prereq_progress(bot, user_id, user_name, order, product, progress, purchased_paket_id)
+        else:
+            await _process_completed_order_delivery(
+                bot, order_id, order['paket_id'], user_id, user_name, order.get('harga_dibayar') or 0,
+                source_title="🔓 <b>AKSES PRODUK TERBUKA</b>", cascade=False,
             )
 
-        async def _finalize_auto_prereq(order_id=oid, order_data=order, paket_data=paket):
-            await hapus_notif_lama(bot, order_id)
-            msg_id = await kirim_notif(
-                bot,
-                _format_order_notif(
-                    "✅ <b>LINK AUTO-TERKIRIM</b>",
-                    user_name, user_id, paket_data, order_id,
-                    amount=order_data.get('harga_dibayar', 0),
-                    extra="🔓 Link otomatis dikirim karena semua syarat terpenuhi ✅"
-                )
-            )
-            if msg_id:
-                await set_admin_msg_id(order_id, msg_id)
-
-        spawn_background(_finalize_auto_prereq(), name=f"auto-prereq-finalize-{oid}")
-
-# =================== ADMIN: KIRIM LINK PREREQ MANUAL ===================
 
 @admin_callback
 @emoji_surface('admin_other')
-async def admin_kirim_link_prereq(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_kirim_link_prereq(update, context):
     query = update.callback_query
     await _fast_callback_ack(query)
-
-    if not await is_admin(query.from_user.id, context):
-        await _callback_feedback(query, context, "⛔ Akses ditolak.")
+    order = await get_order_by_id(query.data.split("|", 1)[1])
+    if not order or order['status'] != 'completed':
+        await _callback_feedback(query, context, "Pesanan belum lunas atau tidak ditemukan.")
         return
+    product = await get_resend_product(order['paket_id'])
+    status, detail = await _deliver_paid_access(context.bot, order, product, mode='manual',
+                                               title="🔓 <b>AKSES PRODUK TERBUKA</b>")
+    await _callback_feedback(query, context, detail)
+    if status == 'sent':
+        spawn_background(_publish_public_testimonial(context.bot, order['order_id']))
+        await _auto_deliver_pending_prereq_orders(context.bot, order['user_id'], order.get('user_name') or 'User',
+                                                 purchased_paket_id=order['paket_id'])
 
-    order_id = query.data.split("|")[1]
+
+def _order_delivery_markup(order):
+    order_id = order.get('order_id')
+    if not order_id or not is_valid_order_id(order_id):
+        return None
+    if order.get('delivery_status') == 'uncertain':
+        return InlineKeyboardMarkup([[InlineKeyboardButton(
+            "Periksa Pengiriman", callback_data=f"dl|review|{order_id}"
+        )]])
+    if order.get('status') == 'completed' and order.get('delivery_status') in ('failed', 'held'):
+        return _admin_prereq_action_keyboard(order_id)
+    return None
+
+
+@admin_callback
+@emoji_surface('admin_other')
+async def admin_delivery_review(update, context):
+    query = update.callback_query
+    await _fast_callback_ack(query)
+    _, action, order_id = query.data.split('|')
     order = await get_order_by_id(order_id)
-    if not order:
-        await query.edit_message_text("❌ Order tidak ditemukan.")
+    if not order or order.get('delivery_status') != 'uncertain':
+        await _callback_feedback(query, context, "Order ini sudah diperiksa atau statusnya berubah.")
         return
-
-    user_id = order['user_id']
-    paket_id = order['paket_id']
-    paket = await get_product(paket_id) or {"emoji": "📦", "nama": "Produk", "harga": 0, "link": DEFAULT_LINK}
-    old_notice_id = order.get('buyer_msg_id')
-
-    if not await atomic_claim_for_delivery(order_id):
-        await _callback_feedback(query, context, "Pesanan belum lunas, sudah dikirim, atau sedang diproses.")
-        return
-    group_link = await generate_group_link(context.bot, paket, order_id)
-    link = group_link or (paket.get("link") or DEFAULT_LINK)
-
-    kirim_berhasil = False
-    try:
-        with emoji_scope('buyer_manual_access'):
-            msg = await context.bot.send_message(
-                chat_id=user_id,
-                text=_build_buyer_access_text(
-                    paket, order.get('harga_dibayar') or paket.get('harga', 0),
-                    group_link, link, title="🔓 <b>AKSES PRODUK TERBUKA</b>"
-                ),
-                parse_mode="HTML",
-                reply_markup=_build_buyer_access_keyboard(group_link, link),
-                protect_content=True,
-            )
-        kirim_berhasil = True
-    except Exception as e:
-        delivery_error = e
-        logger.error(f"[PREREQ] Gagal kirim link manual ke buyer {user_id}: {type(e).__name__}")
-
-    if kirim_berhasil:
-        await _retain_delivery_result(order_id, link)
-        spawn_background(_publish_public_testimonial(context.bot, order_id), name=f'public-testi-{order_id}')
-        if msg and getattr(msg, 'message_id', None):
-            try:
-                await set_buyer_msg_id(order_id, msg.message_id)
-            except Exception as exc:
-                logger.warning(f"[PREREQ] Gagal menyimpan buyer_msg_id {order_id}: {exc}")
-        if old_notice_id:
-            await _safe_delete_chat_message(
-                context.bot, user_id, old_notice_id, "pesan hold syarat lama"
-            )
-    else:
-        await _record_delivery_failure(order_id, delivery_error)
-
-    if kirim_berhasil:
+    if action == 'review':
         await query.edit_message_text(
-            query.message.text + f"\n\n✅ <b>Link sudah dikirim ke buyer oleh {esc(query.from_user.full_name)}.</b>",
-            parse_mode="HTML"
+            f"Order {order_id}\n\nHubungi buyer untuk memastikan apakah akses sudah diterima. "
+            "Pilih hasil setelah mendapat konfirmasi.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Buyer sudah menerima", callback_data=f"dl|yes|{order_id}")],
+                [InlineKeyboardButton("Terbukti belum terkirim", callback_data=f"dl|no|{order_id}")],
+                [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_orders")],
+            ]),
         )
-    else:
-        await query.answer("❌ Gagal kirim link ke buyer. Cek bot tidak diblokir buyer.", show_alert=True)
+        return
+    if await _order_transition(order_delivery.reconcile, order_id, action == 'yes'):
+        if action == 'yes':
+            spawn_background(_publish_public_testimonial(context.bot, order_id))
+        markup = _admin_prereq_action_keyboard(order_id) if action == 'no' else None
+        await query.edit_message_text("Hasil pemeriksaan disimpan.", reply_markup=markup)
+
 
 # =================== AUTO-APPROVE & REVOKE JOIN REQUEST ===================
 
-def _check_join_request_sync(user_id, chat_id):
-    with db_session_safe() as conn:
-        with conn.cursor() as c:
-            c.execute("""
-                SELECT o.id FROM orders o
-                JOIN products p ON o.paket_id = p.paket_id
-                WHERE o.user_id = %s AND o.status = 'completed'
-                AND p.group_chat_id = %s
-                ORDER BY o.id DESC LIMIT 1
-            """, (user_id, chat_id))
-            return c.fetchone()
+def _check_join_request_sync(user_id, chat_id, username=None):
+    """Return whether the request targets a managed product and whether access is allowed."""
+    destinations = [str(chat_id)]
+    if username:
+        destinations.append(f'@{username.lower()}')
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """SELECT paket_id FROM products WHERE lower(btrim(group_chat_id))=ANY(%s)""",
+            (destinations,),
+        )
+        products = [row['paket_id'] for row in cursor]
+        if not products:
+            return False, False
+        cursor.execute(
+            """SELECT o.*, p.requires_paket_ids FROM orders o JOIN products p USING(paket_id)
+               WHERE o.user_id=%s AND o.status='completed' AND p.paket_id=ANY(%s)
+               ORDER BY o.id DESC""",
+            (user_id, products),
+        )
+        orders = cursor.fetchall()
+        return True, any(
+            _previously_granted(order) or not _prerequisites_missing(cursor, user_id, order['requires_paket_ids'])
+            for order in orders
+        )
 
-async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def _has_paid_group_access(user_id, chat_id):
+    _, allowed = await run_db(_check_join_request_sync, user_id, chat_id)
+    return allowed
+
+
+async def handle_join_request(update, context):
     if await _claim_free.join_request(update, context):
         return
-    join_req = update.chat_join_request
-    if not join_req:
+    request = update.chat_join_request
+    if not request:
         return
-
-    user_id = join_req.from_user.id
-    chat_id = str(join_req.chat.id)
-
-    row = await run_db(_check_join_request_sync, user_id, chat_id)
-
-    if row:
-        try:
-            await join_req.approve()
-            logger.info(f"[JOIN] ✅ Approved {user_id} ke chat {chat_id}")
-            if join_req.invite_link and join_req.invite_link.invite_link:
+    uid, chat_id = request.from_user.id, request.chat.id
+    managed, allowed = await run_db(_check_join_request_sync, uid, chat_id, getattr(request.chat, 'username', None))
+    if not managed:
+        return
+    try:
+        if allowed and not await is_banned(uid):
+            await request.approve()
+            invite = request.invite_link
+            if (invite and invite.creator.id == context.bot.id and (invite.name or '').startswith('Order-')
+                    and not invite.is_primary and not invite.is_revoked):
                 try:
-                    await context.bot.revoke_chat_invite_link(
-                        chat_id=join_req.chat.id,
-                        invite_link=join_req.invite_link.invite_link
-                    )
-                except Exception as rev_err:
-                    logger.debug(f"[JOIN] Gagal revoke link: {rev_err}")
-        except Exception as e:
-            logger.error(f"[JOIN] Gagal approve {user_id} ke {chat_id}: {e}")
-    else:
-        try:
-            await join_req.decline()
-            logger.info(f"[JOIN] ❌ Declined {user_id} ke chat {chat_id}")
-        except Exception as e:
-            logger.error(f"[JOIN] Gagal decline {user_id} ke {chat_id}: {e}")
+                    await context.bot.revoke_chat_invite_link(chat_id=chat_id, invite_link=invite.invite_link)
+                except telegram.error.TelegramError as exc:
+                    logger.info("[JOIN] Undangan order belum dapat dicabut (%s)", type(exc).__name__)
+        else:
+            await request.decline()
+    except telegram.error.TelegramError as exc:
+        logger.warning("[JOIN] Hasil permintaan belum terkonfirmasi (%s)", type(exc).__name__)
+
 
 # =================== USER: TESTIMONI HANDLERS ===================
 
@@ -6972,7 +7043,7 @@ async def admin_testi_reject(update: Update, context: ContextTypes.DEFAULT_TYPE)
 # =================== ADMIN: KELOLA PRODUK ===================
 
 async def cmd_produk(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     await _send_produk_menu(context, chat_id=update.message.from_user.id, message=update.message)
 
@@ -7428,7 +7499,7 @@ async def _build_pending_orders_text_and_keyboard(page: int = 0, back_callback: 
 
 @emoji_surface('admin')
 async def cmd_aktif(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
 
     text, keyboard = await _build_active_orders_text_and_keyboard()
@@ -7465,6 +7536,8 @@ async def admin_cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await _callback_feedback(query, context, "Format tidak valid.")
         return
 
+    if not parts[1].isdigit() or not is_valid_order_id(parts[2]):
+        return
     target_user_id = int(parts[1])
     order_id = parts[2]
 
@@ -7554,43 +7627,34 @@ async def admin_manual_confirm(update: Update, context: ContextTypes.DEFAULT_TYP
     if target_user_id != int(order['user_id']):
         await _callback_feedback(query, context, "User pesanan tidak cocok.")
         return
-    paket = await get_product(order['paket_id']) or {"emoji": "📦", "nama": order['paket_id'], "harga": 0, "link": DEFAULT_LINK}
-
-    ok = await mark_order_completed(order_id)
-    if not ok:
-        await query.edit_message_text("⚠️ Order sudah diproses sebelumnya (mungkin oleh webhook).")
+    if not await _confirm_payment_as_admin(context.bot, order, expected_status="waiting"):
+        await query.edit_message_text("⚠️ Pembayaran belum terverifikasi atau sudah diproses. Cek status di payment gateway.")
         return
-
     await _stop_payment_task(target_user_id, order_id)
-    await _process_completed_order_delivery(
-        context.bot,
-        order_id=order_id,
-        paket_id=order['paket_id'],
-        user_id=target_user_id,
-        user_name=order.get('user_name', '-'),
-        paid_amount=order.get('harga_dibayar') or paket.get('harga', 0),
-        source_title="✅ <b>DIKONFIRMASI MANUAL</b>",
-        paket=paket,
-    )
-
-    refreshed = await get_order_by_id(order_id)
-    delivery_status = (refreshed or {}).get('delivery_status', 'processed')
-    delivery_label = {
-        'sent': '✅ Link terkirim',
-        'held': '⏸️ Link ditahan karena syarat belum terpenuhi',
-        'failed': '⚠️ Link gagal dikirim, cek manual',
-        'pending': '⏳ Pengiriman sedang diproses',
-    }.get(delivery_status, '✅ Diproses')
-
     await query.edit_message_text(
-        f"✅ <b>Pembayaran Dikonfirmasi Manual</b>\n\n"
-        f"👤 Buyer: {tg_user_link(target_user_id, order.get('user_name', '-'))}\n"
-        f"📦 Paket: {esc(product_badge(paket, paket['emoji']))} {esc(paket['nama'])}\n"
-        f"📝 Order ID: <code>{esc(order_id)}</code>\n"
-        f"🔗 Status: {delivery_label}",
+        f"✅ <b>Pembayaran terverifikasi</b>\nOrder <code>{esc(order_id)}</code> masuk antrean pengiriman.",
         parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Kembali ke Orders", callback_data="admpanel_orders")]])
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Kembali ke Orders", callback_data="admpanel_orders")]]),
     )
+
+
+async def _confirm_payment_as_admin(bot, order, *, expected_status):
+    amount = _safe_int(order.get('harga_dibayar'), 0)
+    if order.get('provider_transaction_id'):
+        detail = await get_transaction_detail(order['order_id'], amount)
+        if not detail or detail.get('status') != 'completed' or detail.get('amount') != amount or amount <= 0:
+            return False
+        return await _apply_payment_evidence(order, amount, detail.get('provider_status') or 'settlement',
+                                             bot=bot, expected_status=expected_status)
+    # A pre-gateway pending order is the explicit manual verification flow.
+    if expected_status == 'pending' and await mark_order_completed(order['order_id'], expected_status='pending'):
+        await _process_completed_order_delivery(
+            bot, order['order_id'], order['paket_id'], order['user_id'], order.get('user_name') or 'User', amount,
+            source_title="✅ <b>DIKONFIRMASI MANUAL</b>",
+        )
+        return True
+    return False
+
 
 # =================== ADMIN: STATISTIK ===================
 
@@ -7760,7 +7824,7 @@ def _build_stats_text(s: dict, now: datetime) -> str:
 
 @emoji_surface('admin')
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     now = now_wib()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -7862,89 +7926,113 @@ async def _generate_json_export():
     )
     return payload_text, len(products), len(orders), len(banned)
 
+def _backup_schema_sync():
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute(database_backup.HISTORY_SCHEMA)
+
+
+def _admin_schema_sync():
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute("""CREATE TABLE IF NOT EXISTS monitor_grant_revocations (
+            grant_id TEXT PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )""")
+        cursor.execute("""CREATE TABLE IF NOT EXISTS super_admins (
+            user_id BIGINT PRIMARY KEY CHECK (user_id>0),
+            added_by BIGINT NOT NULL, added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            grant_id TEXT NOT NULL UNIQUE
+        )""")
+
+
+def _backup_status_sync(trigger=None, backup_id=None, *, status=None, size=None, tables=None,
+                        integrity=None, error_code=None):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        if trigger:
+            cursor.execute("INSERT INTO backup_history(trigger, status) VALUES (%s, 'running') RETURNING id",
+                           (trigger,))
+            return cursor.fetchone()['id']
+        if backup_id:
+            cursor.execute(
+                """UPDATE backup_history SET status=%s, size_bytes=%s, table_count=%s,
+                          integrity_ok=%s, error_code=%s WHERE id=%s""",
+                (status, size, tables, integrity, error_code, backup_id),
+            )
+            return
+        cursor.execute("SELECT * FROM backup_history ORDER BY id DESC LIMIT 5")
+        return cursor.fetchall()
+
+
+def _read_backup_snapshot_sync():
+    with db_session_safe() as conn:
+        return database_backup.snapshot(conn)
+
+
+_backup_lock = asyncio.Lock()
+
+
 @emoji_surface('admin')
-async def _kirim_backup(bot):
-    ts = now_wib().strftime('%Y%m%d_%H%M%S')
-    zip_name = f"backup_{ts}.zip"
-    try:
-        products, orders, banned, testimonials, settings, admins = await run_db_admin(_generate_full_export_sync)
-
-        def _build_backup_zip():
-            payload = {
-                "export_time": now_wib().strftime('%H:%M, %d/%m/%Y'),
-                "version": "3.0",
-                "products": products,
-                "orders": orders,
-                "banned_users": banned,
-                "testimonials": testimonials,
-                "settings": settings,
-                "admins": admins,
-            }
-            json_bytes = json.dumps(
-                payload, ensure_ascii=False, indent=2, default=str
-            ).encode("utf-8")
-
-            import io as _io
-
-            def _rows_to_csv_bytes(rows: list) -> bytes:
-                if not rows:
-                    return b""
-                text_buf = _io.StringIO()
-                writer = csv.DictWriter(
-                    text_buf, fieldnames=list(rows[0].keys()), extrasaction='ignore'
-                )
-                writer.writeheader()
-                writer.writerows([
-                    {k: str(v) if v is not None else '' for k, v in row.items()}
-                    for row in rows
-                ])
-                return text_buf.getvalue().encode("utf-8")
-
-            buffer = BytesIO()
-            with zipfile.ZipFile(buffer, mode='w', compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr("backup.json", json_bytes)
-                zf.writestr("orders.csv", _rows_to_csv_bytes(orders))
-                zf.writestr("products.csv", _rows_to_csv_bytes(products))
-                zf.writestr("banned_users.csv", _rows_to_csv_bytes(banned))
-                zf.writestr("testimonials.csv", _rows_to_csv_bytes(testimonials))
-                zf.writestr("admins.csv", _rows_to_csv_bytes(admins))
-            buffer.seek(0)
-            buffer.name = zip_name
-            return buffer
-
-        zip_buf = await run_cpu(_build_backup_zip)
-
-        await bot.send_document(
-            chat_id=ADMIN_ID,
-            document=zip_buf,
-            filename=zip_name,
-            caption=(
-                f"📦 <b>Backup Database (ZIP)</b>\n"
-                f"🕒 {now_wib().strftime('%H:%M, %d/%m/%Y')}\n"
-                f"📋 {len(orders)} orders | {len(products)} produk | {len(banned)} banned | "
-                f"{len(testimonials)} testimoni | {len(admins)} admin\n\n"
-                f"<i>Isi ZIP: backup.json · orders.csv · products.csv · banned_users.csv · "
-                f"testimonials.csv · admins.csv</i>"
-            ),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        logger.error(f"Error backup: {e}", exc_info=True)
+async def _kirim_backup(bot, *, trigger='manual', recipient=None, still_authorized=None):
+    recipient = recipient or ADMIN_ID
+    async with _backup_lock:
+        backup_id = None
+        size = tables = integrity = error_code = None
+        status = 'failed'
         try:
-            await bot.send_message(chat_id=ADMIN_ID, text=f"❌ Gagal backup database: {esc(str(e))}", parse_mode="HTML")
-        except Exception as ex:
-            logger.error(f"Gagal kirim pesan kegagalan backup ke admin: {ex}")
+            await _ensure_blast_schema()
+            backup_id = await run_db_admin(_backup_status_sync, trigger)
+            payload = await run_db_admin(_read_backup_snapshot_sync)
+            integrity = False
+            buffer, size = await run_cpu(database_backup.build_archive, payload)
+            integrity = True
+            tables = len(database_backup.TABLES)
+            if size > database_backup.ARCHIVE_LIMIT:
+                raise ValueError("Backup ZIP melebihi batas kirim Telegram")
+            if (recipient != ADMIN_ID and not await is_super_admin(recipient)) or (
+                still_authorized and not await still_authorized()
+            ):
+                return False
+
+            filename = now_wib().strftime('backup_%Y%m%d_%H%M%S.zip')
+            await bot.send_document(
+                chat_id=recipient, document=buffer, filename=filename,
+                caption=(f"📦 <b>Backup Database</b> · v{database_backup.VERSION}\n"
+                         f"{tables} tabel · {size:,} byte · Integritas valid\n"
+                         f"{now_wib().strftime('%d/%m/%Y %H:%M')} WIB"),
+                parse_mode="HTML",
+            )
+            status = 'success'
+        except Exception as exc:
+            error_code = type(exc).__name__
+            logger.warning("[BACKUP] %s gagal (%s)", trigger, error_code)
+            if trigger == 'automatic':
+                try:
+                    await bot.send_message(chat_id=ADMIN_ID, text="❌ Backup otomatis gagal. Periksa Data & Backup.")
+                except telegram.error.TelegramError:
+                    logger.warning("[BACKUP] Notifikasi kegagalan tidak terkirim")
+        finally:
+            if backup_id:
+                try:
+                    await run_db_admin(_backup_status_sync, backup_id=backup_id, status=status,
+                                       size=size, tables=tables, integrity=integrity, error_code=error_code)
+                except Exception:
+                    logger.warning("[BACKUP] Status akhir backup gagal disimpan")
+        return status == 'success'
+
 
 @emoji_surface('admin')
 async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    user_id = update.effective_user.id
+    if not _private_actor(update) or not await is_admin(user_id, context):
         return
-    await update.message.reply_text("⏳ Membuat backup database...")
-    await _kirim_backup(context.bot)
+    message = await update.message.reply_text("⏳ Membuat backup database...")
+    recipient = user_id if await is_super_admin(user_id) else ADMIN_ID
+    ok = await _kirim_backup(context.bot, recipient=recipient, still_authorized=lambda: is_admin(user_id))
+    target = "chat ini" if recipient == user_id else "Owner"
+    await message.edit_text(f"✅ Backup dikirim ke {target}." if ok else "❌ Backup gagal. Periksa Data & Backup.")
+
 
 @emoji_surface('admin')
 async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     await update.message.reply_text("⏳ Menyiapkan export JSON...")
     try:
@@ -7971,7 +8059,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_import_json(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     context.user_data['awaiting_json_import'] = True
     await update.message.reply_text(
@@ -8120,7 +8208,7 @@ def _import_json_data_sync(data: dict):
 
 @emoji_surface('admin')
 async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     if not context.user_data.get('awaiting_json_import'):
         return
@@ -8142,6 +8230,9 @@ async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYP
         await status_msg.edit_text(f"❌ Gagal membaca file JSON: {esc(str(e))}", parse_mode="HTML")
         return
 
+    if not isinstance(data, dict) or data.get("version") == database_backup.VERSION:
+        await status_msg.edit_text("Backup lengkap dipulihkan menggunakan database_backup.py.")
+        return
     if "products" not in data and "orders" not in data:
         await status_msg.edit_text("❌ Format JSON tidak valid. Pastikan file berasal dari /export.")
         return
@@ -8328,51 +8419,21 @@ async def resend_group_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _callback_feedback(query, context, "⚠️ Pembelian tidak ditemukan atau belum lunas.")
             return
         paket = await get_resend_product(order['paket_id'])
-        if not paket:
-            await _callback_feedback(query, context, "⚠️ Produk sudah tidak tersedia. Hubungi admin untuk akses pengganti.")
-            return
-        if order.get('delivery_status') == 'pending':
-            await _callback_feedback(query, context, "⏳ Pengiriman pesanan sedang diproses. Coba lagi sebentar.")
-            return
-        # Previously delivered access (including manual admin releases) remains valid.
-        # Undelivered purchases must satisfy the same prerequisites as initial delivery.
-        if order.get('delivery_status') != 'sent':
-            missing = await check_prerequisites_sync(user_id, paket.get('requires_paket_ids') or '')
-            if missing:
-                await _callback_feedback(query, context, "🔒 Syarat paket belum lengkap. Selesaikan syarat pembelian atau hubungi admin.")
-                return
-        group_link = None
-        if paket.get('group_chat_id'):
-            group_link = await generate_group_link(context.bot, paket, order['order_id'])
-            if not group_link:
-                # The fallback may still point to a deleted group when only Group ID changed.
-                await _callback_feedback(query, context, "⚠️ Link grup terbaru belum bisa dibuat. Hubungi admin agar Group ID dan izin bot di grup pengganti diperiksa.")
-                return
-            link = group_link
+        order.setdefault('user_id', user_id)
+        status, detail = await _deliver_paid_access(context.bot, order, paket, mode='resend')
+        if status == 'sent':
+            context.user_data['_resend_last_sent'] = _time.monotonic()
+            if not _previously_granted(order):
+                spawn_background(_publish_public_testimonial(context.bot, order['order_id']))
+                spawn_background(_auto_deliver_pending_prereq_orders(
+                    context.bot, user_id, order.get('user_name') or 'User', purchased_paket_id=order['paket_id'],
+                    exclude_order_id=order['order_id'],
+                ))
         else:
-            link = (paket.get('link') or '').strip()
-            if not link or link == DEFAULT_LINK:
-                await _callback_feedback(query, context, "⚠️ Akses produk belum tersedia. Hubungi admin.")
-                return
-        await context.bot.send_message(
-            chat_id=user_id,
-            text=_build_buyer_access_text(
-                paket, order.get('harga_dibayar') or paket.get('harga', 0),
-                group_link, link, title="🔄 <b>LINK PRODUK TERBARU</b>"
-            ),
-            parse_mode="HTML",
-            reply_markup=_resend_menu_keyboard(link, group_link),
-            protect_content=True,
-        )
-        context.user_data['_resend_last_sent'] = _time.monotonic()
-        try:
-            await set_sent_link(order['order_id'], link)
-        except Exception:
-            # The buyer already received access; a database error must not claim delivery failed.
-            logger.exception("[RESEND] Link terkirim tetapi gagal menyimpan order %s", order['order_id'])
-    except Exception:
-        logger.exception("[RESEND] Gagal mengirim ulang link")
-        await _callback_feedback(query, context, "⚠️ Link belum berhasil dikirim. Coba /resend lagi sebentar atau hubungi admin.")
+            await _callback_feedback(query, context, detail)
+    except Exception as exc:
+        logger.warning("[RESEND] Pemeriksaan pengiriman tertunda (%s)", type(exc).__name__)
+        await _callback_feedback(query, context, "⚠️ Status akses belum bisa dipastikan. Hubungi admin jika link belum muncul.")
     finally:
         context.user_data.pop('_resend_busy', None)
 
@@ -8440,33 +8501,11 @@ async def _buyer_reminder_loop(bot):
 @emoji_surface('admin')
 async def _auto_backup_loop():
     while True:
-        try:
-            now = now_wib()
-            next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-            wait_secs = (next_midnight - now).total_seconds()
-            await asyncio.sleep(wait_secs)
-            logger.info("[AUTO_BACKUP] Menjalankan backup harian otomatis...")
-            await _kirim_backup(_current_bot)
-        except asyncio.CancelledError:
-            break
-        except Exception as e:
-            logger.error(f"[AUTO_BACKUP] Error di backup loop: {e}")
-            try:
-                if _current_bot:
-                    await _current_bot.send_message(
-                        chat_id=ADMIN_ID,
-                        text=(
-                            f"⚠️ <b>AUTO BACKUP GAGAL</b>\n"
-                            f"========================\n\n"
-                            f"Error: <code>{esc(str(e))}</code>\n"
-                            f"🕒 {now_wib().strftime('%H:%M, %d/%m/%Y')}\n\n"
-                            f"<i>Jalankan /backup secara manual.</i>"
-                        ),
-                        parse_mode="HTML"
-                    )
-            except Exception as ex:
-                logger.error(f"Gagal mengirim status error backup otomatis ke admin: {ex}")
-            await asyncio.sleep(3600)
+        now = now_wib()
+        next_midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        await asyncio.sleep((next_midnight - now).total_seconds())
+        await _kirim_backup(_current_bot, trigger='automatic')
+
 
 async def _cleanup_cooldowns_loop():
     while True:
@@ -9013,7 +9052,7 @@ async def _start_blast_runner(bot,job_id):
 
 
 async def _blast_admin_allowed(update,context):
-    if not update.effective_chat or update.effective_chat.type!='private':
+    if not _private_actor(update):
         if update.callback_query:
             await _fast_callback_ack(update.callback_query,'Buka panel lewat chat pribadi bot.')
         return False
@@ -9405,7 +9444,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Kamu tidak perlu mengisi rating atau ulasan.")
         return
 
-    if await is_admin(user_id, context):
+    if _private_actor(update) and await is_admin(user_id, context):
 
         catalog_prompt = context.user_data.get('awaiting_catalog_page_size')
         if catalog_prompt is not None:
@@ -9665,9 +9704,27 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     )
             return
 
+        if context.user_data.pop('awaiting_add_super_admin', False):
+            if not await is_super_admin(user_id):
+                return
+            if not re.fullmatch(r'[0-9]{1,16}', text) or not 0 < int(text) < 2 ** 52:
+                context.user_data['awaiting_add_super_admin'] = True
+                await update.message.reply_text("Masukkan Telegram User ID berupa angka yang valid.")
+                return
+            new_id = int(text)
+            changed = await _change_super_admin(user_id, new_id)
+            if changed:
+                _invalidate_admin_ids_cache()
+            await update.message.reply_text(
+                "Super Admin ditambahkan." if changed else "ID sudah memiliki akses penuh atau tidak dapat ditambahkan.",
+                reply_markup=InlineKeyboardMarkup([[styled_button("⬅️ Kembali", style="primary",
+                                                                 callback_data="admpanel_admins")]]),
+            )
+            return
+
         if context.user_data.get('awaiting_add_admin'):
             context.user_data.pop('awaiting_add_admin', None)
-            if not is_super_admin(user_id):
+            if not await is_super_admin(user_id):
                 return
             fwd = update.message.forward_from
             if fwd:
@@ -9683,7 +9740,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         parse_mode="HTML"
                     )
                     return
-            if is_super_admin(new_id):
+            if await is_super_admin(new_id):
                 await update.message.reply_text("ℹ️ Itu adalah akun super admin.")
                 return
             await add_admin(new_id, new_name, added_by=user_id)
@@ -9915,7 +9972,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     products = await get_all_products()
     text = "<b>🔗 LINK PRODUK SAAT INI</b>\n========================\n\n"
@@ -9933,7 +9990,7 @@ async def cmd_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin_other')
 async def admin_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
 
     text, keyboard = await _build_pending_orders_text_and_keyboard(0, back_callback="admpanel_orders")
@@ -10040,21 +10097,9 @@ async def admin_konfirmasi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     paket = await get_product(order["paket_id"]) or {"emoji": "📦", "nama": order["paket_id"], "harga": 0, "link": DEFAULT_LINK}
 
     if action == "confirm":
-        ok = await mark_order_completed(order["order_id"], expected_status="pending")
-        if not ok:
-            await query.edit_message_text("⚠️ Order sudah diproses sebelumnya (mungkin oleh webhook).")
+        if not await _confirm_payment_as_admin(context.bot, order, expected_status="pending"):
+            await query.edit_message_text("⚠️ Pembayaran belum terverifikasi atau sudah diproses.")
             return
-
-        await _process_completed_order_delivery(
-            context.bot,
-            order_id=order["order_id"],
-            paket_id=order["paket_id"],
-            user_id=user_id,
-            user_name=order.get('user_name', '-'),
-            paid_amount=order.get('harga_dibayar') or paket.get('harga', 0),
-            source_title="✅ <b>ORDER SELESAI (KONFIRMASI MANUAL)</b>",
-            paket=paket,
-        )
 
         refreshed = await get_order_by_id(order["order_id"])
         delivery_status = (refreshed or {}).get('delivery_status', 'processed')
@@ -10063,7 +10108,7 @@ async def admin_konfirmasi(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'held': '⏸️ Link ditahan karena syarat belum terpenuhi',
             'failed': '⚠️ Link gagal dikirim, cek manual',
             'pending': '⏳ Pengiriman sedang diproses',
-        }.get(delivery_status, '✅ Diproses')
+        }.get(delivery_status, _DELIVERY_STATES.get(delivery_status, '⏳ Menunggu pengiriman'))
 
         await query.edit_message_text(
             f"✅ <b>Dikonfirmasi</b>\n"
@@ -10126,7 +10171,121 @@ async def admin_konfirmasi(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         # =================== ADMIN: PANEL UTAMA ===================
 
-def build_admin_panel_keyboard(user_id: int = None, *, private_chat=False):
+_health_snapshot = None
+_health_lock = asyncio.Lock()
+
+
+async def _time_health_probe(check, timeout):
+    started = _time.monotonic()
+    try:
+        normal = bool(await asyncio.wait_for(check, timeout=timeout))
+    except Exception:
+        normal = False
+    return normal, round((_time.monotonic() - started) * 1000)
+
+
+def _process_health():
+    global _PROCESS_CPU_SAMPLE
+    now, cpu = _time.monotonic(), _time.process_time()
+    previous_now, previous_cpu = _PROCESS_CPU_SAMPLE
+    _PROCESS_CPU_SAMPLE = now, cpu
+    cpu_percent = (cpu - previous_cpu) / max(now - previous_now, 0.001) * 100
+    rss_mib = None
+    try:
+        with open("/proc/self/statm", encoding="ascii") as stats:
+            rss_mib = int(stats.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except (OSError, IndexError, ValueError):
+        pass
+    return int(now - _PROCESS_STARTED), cpu_percent, rss_mib
+
+
+def _gateway_health_lines():
+    lines = []
+    if not AUTOGOPAY_API_KEY:
+        return ["AutoGoPay · Tidak Tersedia"]
+    for source in ('GoPay', 'ShopeePay', 'Webhook'):
+        observation = _gateway_observations.get(source)
+        if not observation or now_wib() - observation[1] > timedelta(minutes=15):
+            lines.append(f"{source} · Belum Diperiksa")
+            continue
+        healthy, observed_at = observation
+        lines.append(f"{source} · {'Normal' if healthy else 'Gangguan'} ({observed_at:%H:%M} WIB)")
+    return lines
+
+
+async def _health_snapshot_text(bot, *, running):
+    global _health_snapshot
+    async with _health_lock:
+        if _health_snapshot and _time.monotonic() - _health_snapshot[0] < 15:
+            return _health_snapshot[1]
+
+        async def monitor_status():
+            if _account_monitor is None:
+                return "Tidak Tersedia"
+            try:
+                report = await asyncio.wait_for(_account_monitor.client.call("system"), timeout=2.5)
+                return {
+                    "running": "Normal",
+                    "paused": "Normal · scheduler dijeda",
+                    "needs_telegram_api": "Gangguan · Telegram API belum dikonfigurasi",
+                }.get(report.get("scheduler"), "Belum Diperiksa · status scheduler belum terkonfirmasi")
+            except Exception:
+                return "Gangguan · service tidak merespons pemeriksaan"
+
+        db, telegram, monitor = await asyncio.gather(
+            _time_health_probe(_probe_database(), 2.5),
+            _time_health_probe(bot.get_me(), 3),
+            monitor_status(),
+        )
+        uptime, cpu, rss = _process_health()
+        duration = str(timedelta(seconds=uptime))
+        active_tasks = set(_background_tasks)
+        active_tasks.update(_payment_tasks.values())
+        if _account_monitor is not None:
+            for view in (_account_monitor, *_account_monitor.actor_views.values()):
+                active_tasks.update((view.task, view.refresh_task, view.qr_runner))
+        amount = sum(task is not None and not task.done() for task in active_tasks)
+        db_status = f"Normal · {db[1]} ms" if db[0] else "Gangguan"
+        telegram_status = f"Normal · {telegram[1]} ms" if telegram[0] else "Gangguan"
+        ram = f"{rss:.1f} MiB RSS" if rss is not None else "Tidak Tersedia"
+        text = "\n".join([
+            "<b>🖥 SYSTEM HEALTH CENTER</b>", "",
+            f"Bot · {'Normal' if running and telegram[0] else 'Gangguan'}",
+            f"Uptime proses · {duration}",
+            f"CPU proses · {cpu:.1f}% dari satu core",
+            f"RAM proses · {ram}",
+            f"Database · {db_status}",
+            f"Telegram API · {telegram_status}",
+            f"Account Monitor · {monitor}",
+            f"Background task aktif · {amount}", "",
+            "<b>Payment gateway</b>",
+            *_gateway_health_lines(), "",
+            f"Diperbarui {now_wib():%d/%m/%Y %H:%M:%S} WIB",
+        ])
+        _health_snapshot = (_time.monotonic(), text)
+        return text
+
+
+@admin_callback
+@emoji_surface('admin_other')
+async def admpanel_health(update, context):
+    query = update.callback_query
+    if not await is_super_admin(query.from_user.id):
+        await _fast_callback_ack(query, "⛔ Hanya Owner dan Super Admin.")
+        return
+    await _fast_callback_ack(query)
+    text = await _health_snapshot_text(context.bot, running=context.application.running)
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh", callback_data="admpanel_health")],
+            [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_back")],
+        ]))
+    except telegram.error.BadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+def build_admin_panel_keyboard(user_id: int = None, *, private_chat=False, full_access=None):
     rows = [
         [InlineKeyboardButton("🎁 Pengaturan Claim Free", callback_data="cf_admin")],
         [
@@ -10147,31 +10306,40 @@ def build_admin_panel_keyboard(user_id: int = None, *, private_chat=False):
             InlineKeyboardButton("⚙️ Pengaturan",     callback_data="admpanel_setting"),
         ],
     ]
-    if user_id and is_super_admin(user_id):
+    if full_access is None:
+        full_access = user_id == ADMIN_ID
+    if full_access:
         rows.append([InlineKeyboardButton("👥 Kelola Admin", callback_data="admpanel_admins")])
-        if private_chat and _account_monitor is not None:
-            rows.append([InlineKeyboardButton("📡 Account Monitor", callback_data="am:home")])
+        if private_chat:
+            operational = [InlineKeyboardButton("🖥 System Health Center", callback_data="admpanel_health")]
+            if _account_monitor is not None:
+                operational.insert(0, InlineKeyboardButton("📡 Account Monitor", callback_data="am:home"))
+            rows.append(operational)
     rows.append([InlineKeyboardButton("💎 Pengaturan Premium Emoji", callback_data="admpanel_emoji")])
     return InlineKeyboardMarkup(rows)
 
 @emoji_surface('admin_main')
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.message.from_user.id
-    if not await is_admin(uid, context):
+    if not _private_actor(update) or not await is_admin(uid, context):
         return
     context.user_data.pop('awaiting_custom_emoji', None)
+    context.user_data.pop('awaiting_add_super_admin', None)
+    if _account_monitor is not None:
+        _account_monitor.leave(uid)
     await update.message.reply_text(
         "<b>⚙️ PANEL ADMIN</b>\n"
         "========================\n\n"
         "Pilih menu yang ingin dibuka:",
         parse_mode="HTML",
-        reply_markup=build_admin_panel_keyboard(uid, private_chat=update.effective_chat.type == "private")
+        reply_markup=build_admin_panel_keyboard(uid, private_chat=True, full_access=await is_super_admin(uid))
     )
 
 @admin_callback
 @emoji_surface('admin_main')
 async def admpanel_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop('awaiting_custom_emoji', None)
+    context.user_data.pop('awaiting_add_super_admin', None)
     query = update.callback_query
     await query.answer()
     await query.edit_message_text(
@@ -10179,7 +10347,7 @@ async def admpanel_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "========================\n\n"
         "Pilih menu yang ingin dibuka:",
         parse_mode="HTML",
-        reply_markup=build_admin_panel_keyboard(query.from_user.id, private_chat=update.effective_chat.type == "private")
+        reply_markup=build_admin_panel_keyboard(query.from_user.id, private_chat=True, full_access=await is_super_admin(query.from_user.id))
     )
 
 @admin_callback
@@ -10309,33 +10477,46 @@ async def blast_retype(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admpanel_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    history = await run_db_admin(_backup_status_sync)
+    status_names = {'success': 'Berhasil', 'failed': 'Gagal', 'running': 'Belum terkonfirmasi'}
+    lines = [
+        "💾 <b>DATA &amp; BACKUP</b>", "",
+        "Otomatis · Aktif, setiap 00.00 WIB",
+        "Cakupan · Produk, transaksi, pengaturan, admin, testimoni, Claim Free, broadcast dan data operasional.",
+        "", "<b>Riwayat terbaru</b>",
+    ]
+    for row in history:
+        timestamp = row['created_at'].astimezone(WIB).strftime('%d/%m %H:%M')
+        mode = 'Otomatis' if row['trigger'] == 'automatic' else 'Manual'
+        size = f"{row['size_bytes']:,} byte" if row['size_bytes'] is not None else '—'
+        integrity = {True: 'Valid', False: 'Gagal'}.get(row['integrity_ok'], 'Belum diperiksa')
+        lines.append(f"{timestamp} WIB · {mode} · {status_names[row['status']]} · {size} · {integrity}")
+    if not history:
+        lines.append("Belum ada backup tercatat.")
     keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📦 Backup (.txt)", callback_data="admpanel_data_backup"),
-            InlineKeyboardButton("📤 Export (.json)", callback_data="admpanel_data_export"),
-        ],
-        [InlineKeyboardButton("📥 Import JSON",    callback_data="admpanel_data_import")],
+        [InlineKeyboardButton("📦 Backup ZIP", callback_data="admpanel_data_backup")],
+        [InlineKeyboardButton("📤 Export JSON", callback_data="admpanel_data_export")],
+        [InlineKeyboardButton("📥 Import JSON", callback_data="admpanel_data_import")],
         [InlineKeyboardButton("🔗 Info Link Produk", callback_data="admpanel_data_link")],
         [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_back")],
     ])
-    await query.edit_message_text(
-        "<b>💾 DATA &amp; BACKUP</b>\n"
-        "========================\n\n"
-        "Pilih tindakan:",
-        parse_mode="HTML",
-        reply_markup=keyboard
-    )
+    await query.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=keyboard)
+
 
 @admin_callback
 @emoji_surface('admin_other')
 async def admpanel_data_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer("⏳ Membuat backup...")
-    await _kirim_backup(context.bot)
+    actor = query.from_user.id
+    recipient = actor if await is_super_admin(actor) else ADMIN_ID
+    success = await _kirim_backup(context.bot, recipient=recipient, still_authorized=lambda: is_admin(actor))
+    target = "chat ini" if recipient == actor else "Owner"
     await query.edit_message_text(
-        "✅ Backup berhasil dikirim ke DM kamu.",
+        f"✅ Backup dikirim ke {target}." if success else "❌ Backup gagal. Periksa riwayat backup.",
         reply_markup=InlineKeyboardMarkup([[styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_data")]])
     )
+
 
 @admin_callback
 @emoji_surface('admin_other')
@@ -10882,34 +11063,29 @@ async def admpanel_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
     group_link = group_link or '- (tombol disembunyikan)'
 
     text = (
-        "<b>⚙️ PENGATURAN</b>\n"
-        "========================\n\n"
-        "<b>📢 Channel Notifikasi Order</b>\n"
-        f"{ch_status}\n\n"
-        "<b>💠 Channel Testimoni Transaksi Publik</b>\n"
-        f"{testi_ch_status}\n\n"
-        "<b>⚙️ Maintenance Mode</b>\n"
-        f"{maint_status}\n\n"
-        "<b>⭐ Link Button Testimoni</b>\n"
-        f"<code>{esc(link_testi)}</code>\n\n"
-        "<b>💬 Link Admin/CS</b>\n"
-        f"<code>{esc(link_admin)}</code>\n\n"
-        "<b>👥 Tombol Grup Menu Utama</b>\n"
-        f"Nama: <b>{esc(group_name)}</b>\n"
-        f"Link: <code>{esc(group_link)}</code>"
+        "<b>⚙️ PENGATURAN</b>\n\n"
+        "<b>Operasional</b>\n"
+        f"Maintenance {maint_status}\n"
+        f"Notifikasi order {ch_status}\n"
+        f"Testimoni publik {testi_ch_status}\n\n"
+        "<b>Menu Buyer</b>\n"
+        f"Link Testimoni <code>{esc(link_testi)}</code>\n"
+        f"Link Admin/CS <code>{esc(link_admin)}</code>\n"
+        f"Tombol grup <b>{esc(group_name)}</b>\n"
+        f"<code>{esc(group_link)}</code>"
     )
 
     keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton(maint_btn_label, callback_data="admpanel_setting_maintenance")],
         [
             InlineKeyboardButton("📢 Set Channel Notif", callback_data="admpanel_setting_channel_set"),
             InlineKeyboardButton("🔕 Matikan Notif",    callback_data="admpanel_setting_channel_off"),
         ],
+        [InlineKeyboardButton("📨 Test Notifikasi Order", callback_data="admpanel_setting_channel_test")],
         [
             InlineKeyboardButton("⭐ Set Channel Testi", callback_data="admpanel_setting_testich_set"),
             InlineKeyboardButton("🔕 Matikan Testi",    callback_data="admpanel_setting_testich_off"),
         ],
-        [InlineKeyboardButton("📨 Test Notifikasi Order", callback_data="admpanel_setting_channel_test")],
-        [InlineKeyboardButton(maint_btn_label,            callback_data="admpanel_setting_maintenance")],
         [
             InlineKeyboardButton("⭐ Ubah Link Testimoni", callback_data="admpanel_setting_link_testi"),
             InlineKeyboardButton("💬 Ubah Link Admin/CS",  callback_data="admpanel_setting_link_admin"),
@@ -11214,7 +11390,7 @@ async def admpanel_setting_group_link(update: Update, context: ContextTypes.DEFA
 
 @emoji_surface('admin')
 async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     args = context.args
     if not args:
@@ -11242,7 +11418,7 @@ async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     args = context.args
     if not args:
@@ -11264,7 +11440,7 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_daftar_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     banned = await get_all_banned()
     if not banned:
@@ -11277,7 +11453,7 @@ async def cmd_daftar_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_cari(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
         return
     args = context.args
     if not args:
@@ -11290,7 +11466,8 @@ async def cmd_cari(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     paket = await get_product(order['paket_id']) or {"emoji": "📦", "nama": order['paket_id'], "harga": 0}
     detail_text = await build_order_detail_text(order, paket)
-    await update.message.reply_text(detail_text, parse_mode="HTML")
+    await update.message.reply_text(detail_text, parse_mode="HTML",
+                                            reply_markup=_order_delivery_markup(order))
 
 # =================== ADMIN: KELOLA ADMIN (SUPER ADMIN ONLY) ===================
 
@@ -11299,36 +11476,38 @@ async def cmd_cari(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admpanel_admins(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_super_admin(query.from_user.id):
+    if not await is_super_admin(query.from_user.id):
         await query.answer("❌ Hanya super admin.", show_alert=True)
         return
 
+    context.user_data.pop('awaiting_add_super_admin', None)
+    context.user_data.pop('awaiting_add_admin', None)
     admins = await get_all_admins()
-    lines = []
-    for a in admins:
-        lines.append(f"- {esc(a['nama'])} (<code>{a['user_id']}</code>)")
-    admin_list = "\n".join(lines) if lines else "<i>Belum ada admin tambahan.</i>"
-
+    super_admins = await _list_super_admins()
+    ordinary = "\n".join(f"• {esc(a['nama'][:45])} · <code>{a['user_id']}</code>" for a in admins[:20])
+    delegated = "\n".join(f"• <code>{uid}</code>" for uid in super_admins[:20])
     text = (
-        "<b>👥 KELOLA ADMIN</b>\n"
-        "========================\n\n"
-        "<b>Daftar Admin Saat Ini:</b>\n"
-        f"{admin_list}\n\n"
-        "<i>Admin tambahan bisa akses semua fitur panel kecuali menu Kelola Admin.</i>"
+        f"<b>👥 KELOLA ADMIN</b>\n\nOwner utama · <code>{ADMIN_ID}</code> (permanen)\n\n"
+        f"<b>Super Admin · {len(super_admins)}</b>\n{delegated or 'Belum ada'}\n"
+        "Akses operasional setara Owner.\n\n"
+        f"<b>Admin biasa · {len(admins)}</b>\n{ordinary or 'Belum ada'}"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Tambah Admin", callback_data="admpanel_admin_add")],
-        [InlineKeyboardButton("➖ Hapus Admin",  callback_data="admpanel_admin_remove")],
-        [styled_button("⬅️ Kembali", style="primary",       callback_data="admpanel_back")],
+        [InlineKeyboardButton("➕ Tambah Super Admin", callback_data="admpanel_super_add")],
+        [InlineKeyboardButton("➖ Hapus Super Admin", callback_data="admpanel_super_remove")],
+        [InlineKeyboardButton("➕ Tambah Admin", callback_data="admpanel_admin_add"),
+         InlineKeyboardButton("➖ Hapus Admin", callback_data="admpanel_admin_remove")],
+        [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_back")],
     ])
     await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+
 
 @admin_callback
 @emoji_surface('admin_other')
 async def admpanel_admin_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_super_admin(query.from_user.id):
+    if not await is_super_admin(query.from_user.id):
         await query.answer("❌ Hanya super admin.", show_alert=True)
         return
     context.user_data['awaiting_add_admin'] = True
@@ -11347,7 +11526,7 @@ async def admpanel_admin_add(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def admpanel_admin_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_super_admin(query.from_user.id):
+    if not await is_super_admin(query.from_user.id):
         await query.answer("❌ Hanya super admin.", show_alert=True)
         return
 
@@ -11377,7 +11556,7 @@ async def admpanel_admin_remove(update: Update, context: ContextTypes.DEFAULT_TY
 async def admpanel_admin_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not is_super_admin(query.from_user.id):
+    if not await is_super_admin(query.from_user.id):
         await query.answer("❌ Hanya super admin.", show_alert=True)
         return
 
@@ -11394,6 +11573,63 @@ async def admpanel_admin_del(update: Update, context: ContextTypes.DEFAULT_TYPE)
         parse_mode="HTML",
         reply_markup=InlineKeyboardMarkup([[styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_admins")]])
     )
+
+@admin_callback
+@emoji_surface('admin_other')
+async def admpanel_super_admin(update, context):
+    query = update.callback_query
+    if not await is_super_admin(query.from_user.id):
+        await _fast_callback_ack(query, "⛔ Hanya Owner dan Super Admin.")
+        return
+    await _fast_callback_ack(query)
+    back = [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_admins")]
+    _, _, action = query.data.partition("admpanel_super_")
+    if action == 'add':
+        context.user_data.pop('awaiting_add_admin', None)
+        context.user_data['awaiting_add_super_admin'] = True
+        await query.edit_message_text(
+            "Kirim Telegram User ID akun yang akan mendapat akses penuh.",
+            reply_markup=InlineKeyboardMarkup([back]),
+        )
+        return
+    if action.startswith('del|'):
+        target_id = int(action.split('|')[1])
+        grant_id = await _change_super_admin(query.from_user.id, target_id, remove=True)
+        if grant_id:
+            _invalidate_admin_ids_cache()
+            if _account_monitor is not None:
+                await _account_monitor.revoke_actor(target_id, grant_id)
+                try:
+                    await _flush_monitor_grant_revocations()
+                except Exception as exc:
+                    logger.info("[MONITOR] Pencabutan sesi web tertunda (%s)", type(exc).__name__)
+                    await query.edit_message_text(
+                        "Akses panel sudah dicabut. Pencabutan sesi login Account Monitor sedang menunggu sinkronisasi.",
+                        reply_markup=InlineKeyboardMarkup([back]),
+                    )
+                    return
+        await query.edit_message_text(
+            "Akses Super Admin dicabut." if grant_id else "Akun tidak dapat dihapus.",
+            reply_markup=InlineKeyboardMarkup([back]),
+        )
+        return
+    _, _, page_value = action.partition('|')
+    page = min(100000, int(page_value or '0'))
+    members = await _list_super_admins()
+    items = members[page * 12:page * 12 + 12]
+    rows = [[InlineKeyboardButton(f"🗑️ {uid}", callback_data=f"admpanel_super_del|{uid}")] for uid in items]
+    navigation = []
+    if page:
+        navigation.append(InlineKeyboardButton("⬅️ Sebelumnya", callback_data=f"admpanel_super_remove|{page - 1}"))
+    if (page + 1) * 12 < len(members):
+        navigation.append(InlineKeyboardButton("Berikutnya ➡️", callback_data=f"admpanel_super_remove|{page + 1}"))
+    if navigation:
+        rows.append(navigation)
+    await query.edit_message_text(
+        "Pilih akun yang akan dicabut akses penuhnya." if members else "Belum ada Super Admin tambahan.",
+        reply_markup=InlineKeyboardMarkup([*rows, back]),
+    )
+
 
 # =================== GLOBAL ERROR HANDLER ===================
 
@@ -11424,18 +11660,24 @@ def _install_uvloop_if_available():
 
 from account_health_monitor import AccountMonitorPanel
 from claim_free import ClaimFree
-_account_monitor = AccountMonitorPanel.from_env(ADMIN_ID, emoji_scope, _fast_callback_ack, _telegram_background_options)
+_account_monitor = AccountMonitorPanel.from_env(
+    ADMIN_ID, emoji_scope, _fast_callback_ack, _telegram_background_options, lookup_grant=_super_admin_grant,
+)
 
 _claim_free = ClaimFree(db_session_safe, run_db, is_admin, is_banned,
-                        paid_access=lambda uid, chat: run_db(_check_join_request_sync, uid, str(chat)))
+                        paid_access=_has_paid_group_access)
 
 def main():
     init_pool()
     _claim_free.migrate()
+    _backup_schema_sync()
+    _admin_schema_sync()
     if RUN_DB_MIGRATIONS_ON_STARTUP:
         init_db()
     else:
         logger.info("[DB] Startup migrations dilewati (RUN_DB_MIGRATIONS_ON_STARTUP=0).")
+
+    _delivery_schema_sync()
 
     rate_limiter = None
     if BuyerPriorityRateLimiter is not None:
@@ -11531,6 +11773,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_rate_back_stars, pattern="^rate_back_stars\\|"))
 
     # Admin Prerequisite Manual Handler
+    app.add_handler(CallbackQueryHandler(admin_delivery_review, pattern=r"^dl\|(review|yes|no)\|HFB-[0-9]+-[0-9]{14}-[A-Z0-9]{4}$"))
     app.add_handler(CallbackQueryHandler(admin_kirim_link_prereq, pattern="^admin_kirim_link_prereq\\|"))
 
     # Admin Testimonial Verification
@@ -11555,6 +11798,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admin_manual_confirm, pattern="^adm_konfirm\\|"))
 
     # Admin Main Panel Navigation Flow
+    app.add_handler(CallbackQueryHandler(admpanel_health, pattern="^admpanel_health$"))
     app.add_handler(CallbackQueryHandler(admpanel_back,            pattern="^admpanel_back$"))
     app.add_handler(CallbackQueryHandler(admpanel_produk,          pattern="^admpanel_produk$"))
     app.add_handler(CallbackQueryHandler(admpanel_orders,          pattern="^admpanel_orders$"))
@@ -11604,6 +11848,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admpanel_setting_group_link,   pattern="^admpanel_setting_group_link$"))
 
     # Super Admin Management Flow
+    app.add_handler(CallbackQueryHandler(admpanel_super_admin, pattern=r"^admpanel_super_(add|remove(?:\|[0-9]{1,6})?|del\|[0-9]{1,16})$"))
     app.add_handler(CallbackQueryHandler(admpanel_admins,       pattern="^admpanel_admins$"))
     app.add_handler(CallbackQueryHandler(admpanel_admin_add,    pattern="^admpanel_admin_add$"))
     app.add_handler(CallbackQueryHandler(admpanel_admin_remove, pattern="^admpanel_admin_remove$"))

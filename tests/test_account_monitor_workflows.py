@@ -52,3 +52,46 @@ class AccountMonitorWorkflows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Tertunda 1", data[0])
         self.assertIn("Gagal 1", data[1])
         self.assertIn("Pemeriksaan selesai", data[1])
+
+    async def test_adaptive_refresh_retries_disconnect_and_waits_past_previous_limit(self):
+        from account_health_monitor import MonitorUnavailable
+
+        panel = make_panel()
+        waiting = {"success": 0, "failure": 0, "pending": 1, "deferred": 1,
+                   "total": 1, "rows": [], "kind": "account", "next": False}
+        final = {**waiting, "success": 1, "pending": 0, "deferred": 0}
+        panel.client.call.side_effect = [MonitorUnavailable(), *([waiting] * 31), final]
+        query = SimpleNamespace(edit_message_text=AsyncMock())
+        with patch("account_health_monitor.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            await panel.refresh_panel(query, "run", ["9", "0"], panel.view_version)
+        self.assertIn(20, [c.args[0] for c in sleep.await_args_list])
+        self.assertIn("Pemeriksaan selesai", query.edit_message_text.await_args.args[0])
+
+    async def test_super_admin_views_are_isolated_and_revocation_stops_stale_page(self):
+        panel = make_panel()
+        grants = {64: "a" * 32, 70: "b" * 32}
+
+        async def lookup(user_id):
+            return grants.get(user_id)
+
+        panel.lookup_grant = lookup
+
+        def actor(user_id):
+            return SimpleNamespace(effective_user=SimpleNamespace(id=user_id),
+                                   effective_chat=SimpleNamespace(id=user_id, type="private"))
+
+        a = await panel.actor_view(actor(64))
+        b = await panel.actor_view(actor(70))
+        a.view_state(("p", 1, "add"))["selected"].add(-100)
+        self.assertFalse(b.view_state(("p", 1, "add"))["selected"])
+        panel.client.call.return_value = {"token": "x" * 43}
+        panel.client.url = "https://example.test/v1/admin"
+        await a.render("enroll_phone", [])
+        panel.client.call.assert_awaited_once_with("enroll_grant_ticket", grant=grants[64])
+        grants.pop(64)
+        self.assertIsNone(await panel.actor_view(actor(64)))
+        a.client.call.reset_mock()
+        from account_health_monitor import MonitorInput
+        with self.assertRaises(MonitorInput):
+            await a.call("settings")
+        self.assertFalse(a.client.call.await_count)

@@ -191,7 +191,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             await store.admpanel_catalog(callback('admpanel_catalog|layout|2'), self.context)
             await store.admpanel_catalog(size_picker, self.context)
             message = NS(from_user=NS(id=456), text='', reply_text=AsyncMock())
-            update = NS(message=message, effective_chat=NS(id=456))
+            update = NS(message=message, effective_user=message.from_user, effective_chat=NS(id=456, type='private'))
             for value in ('0', '98', '2.5', '-1', 'dua'):
                 message.text = value
                 await store.message_handler(update, self.context)

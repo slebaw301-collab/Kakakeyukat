@@ -131,12 +131,15 @@ class ClaimFree:
                         c.execute('UPDATE claim_free_config SET backup_chat=%s,backup_link=%s,backup_required=TRUE,enabled=FALSE,version=version+1 WHERE id=1 AND version=%s RETURNING id', (chat, link, version))
                         saved = bool(c.fetchone())
                         if saved:
-                            c.execute('DELETE FROM claim_free_backup_requests WHERE chat_id<>%s', (chat,))
+                            c.execute('DELETE FROM claim_free_backup_requests')
                         return saved
                     if action == 'toggle_backup':
                         required, version = args
                         c.execute('UPDATE claim_free_config SET backup_required=%s,enabled=FALSE,version=version+1 WHERE id=1 AND version=%s RETURNING id', (required, version))
-                        return bool(c.fetchone())
+                        saved = bool(c.fetchone())
+                        if saved:
+                            c.execute('DELETE FROM claim_free_backup_requests')
+                        return saved
                     if action == 'toggle_backup_mode':
                         requested, version = args
                         c.execute('UPDATE claim_free_config SET backup_join_request=%s,enabled=FALSE,version=version+1 WHERE id=1 AND version=%s RETURNING id', (requested, version))
@@ -146,16 +149,21 @@ class ClaimFree:
                         return saved
                     if action == 'backup_request':
                         chat, uid, event_at, requested = args
+                        c.execute('SELECT 1 FROM claim_free_config WHERE id=1 AND backup_chat=%s AND backup_join_request FOR SHARE', (chat,))
+                        if not c.fetchone():
+                            return False
                         c.execute('''INSERT INTO claim_free_backup_requests(chat_id,user_id,event_at,requested)
                             VALUES(%s,%s,%s,%s) ON CONFLICT(chat_id,user_id) DO UPDATE
                             SET event_at=EXCLUDED.event_at,requested=EXCLUDED.requested
                             WHERE claim_free_backup_requests.event_at<EXCLUDED.event_at
                             OR (claim_free_backup_requests.event_at=EXCLUDED.event_at
                                 AND NOT EXCLUDED.requested)''', (chat, uid, event_at, requested))
-                    if action == 'has_backup_request':
-                        c.execute('SELECT requested FROM claim_free_backup_requests WHERE chat_id=%s AND user_id=%s', args)
+                    if action in ('has_backup_request', 'backup_request_unresolved'):
+                        c.execute("""SELECT requested, event_at BETWEEN NOW() - INTERVAL '30 minutes'
+                                               AND NOW() + INTERVAL '1 minute' AS recent
+                                     FROM claim_free_backup_requests WHERE chat_id=%s AND user_id=%s""", args)
                         row = c.fetchone()
-                        return bool(row and row['requested'])
+                        return bool(row and row['requested'] and (row['recent'] or action == 'backup_request_unresolved'))
                     if action == 'toggle':
                         enabled, version = args
                         c.execute('UPDATE claim_free_config SET enabled=%s,version=version+1 WHERE id=1 AND version=%s RETURNING id', (enabled, version))
@@ -302,23 +310,23 @@ class ClaimFree:
             return FAILED
         if cfg.get('backup_join_request'):
             return (FAILED.replace('Kamu belum bergabung ke Grup/Channel Testimoni Hyper Store.',
-                                   'Pastikan sudah bergabung ke Testimoni dan sudah menjadi member atau mengajukan permintaan bergabung ke Backup.')
+                                   'Pastikan sudah bergabung ke Testimoni dan menjadi member Backup, atau ajukan permintaan ke Backup lalu verifikasi dalam 30 menit.')
                           .replace('Silakan bergabung terlebih dahulu,', 'Jika permintaan lama belum terdeteksi, batalkan dan ajukan kembali,'))
         return FAILED.replace('Kamu belum bergabung ke Grup/Channel Testimoni Hyper Store.',
                               'Kamu belum memenuhi semua syarat. Pastikan sudah bergabung ke Grup/Channel Testimoni dan Backup Hyper Store.')
 
-    async def verified_requirements(self, bot, cfg, uid):
+    async def verified_requirements(self, bot, cfg, uid, *, enforcement=False):
         if not await self.verified_member(bot, cfg['testi_chat'], uid):
             return False
         if cfg.get('backup_required'):
             if not cfg.get('backup_chat') or not cfg.get('backup_link'):
                 return False
             if cfg.get('backup_join_request'):
-                return await self.verified_backup_request(bot, cfg['backup_chat'], uid)
+                return await self.verified_backup_request(bot, cfg['backup_chat'], uid, enforcement=enforcement)
             return await self.verified_member(bot, cfg['backup_chat'], uid)
         return True
 
-    async def verified_backup_request(self, bot, chat, uid):
+    async def verified_backup_request(self, bot, chat, uid, *, enforcement=False):
         me, member = await asyncio.gather(bot.get_chat_member(chat, bot.id), bot.get_chat_member(chat, uid))
         if me.status != 'creator' and not (me.status == 'administrator' and getattr(me, 'can_invite_users', False)):
             raise ValueError('Bot memerlukan izin Undang Pengguna di Backup.')
@@ -328,7 +336,9 @@ class ClaimFree:
         # Never use request evidence to override a ban or other non-left status.
         if member.status != 'left':
             return False
-        return await self.call('has_backup_request', chat, uid)
+        # Existing access is retained when an aged request has no observed resolution.
+        action = 'backup_request_unresolved' if enforcement else 'has_backup_request'
+        return await self.call(action, chat, uid)
 
     async def reply(self, update, text, markup=None):
         # Dedicated messages; never edits the normal catalog or purchased access.
@@ -472,7 +482,7 @@ class ClaimFree:
             # Fail closed if paid access cannot be checked; never remove a paid buyer.
             if self.paid_access is None or await self.paid_access(uid, cfg['free_chat']):
                 return False
-            if await self.verified_requirements(bot, current, uid):
+            if await self.verified_requirements(bot, current, uid, enforcement=True):
                 return False
             async with self.config_lock:
                 fresh = await self.config()
@@ -486,7 +496,7 @@ class ClaimFree:
                 if await self.paid_access(uid, fresh['free_chat']):
                     return False
                 # Recheck current membership to avoid acting on stale leave updates.
-                if await self.verified_requirements(bot, fresh, uid):
+                if await self.verified_requirements(bot, fresh, uid, enforcement=True):
                     return False
                 # Telegram unban with only_if_banned=False removes a current member
                 # without leaving a permanent ban; no two-step ban/unban failure.

@@ -295,7 +295,8 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
             from_user=SimpleNamespace(id=store.ADMIN_ID), entities=message.entities,
             text=message.text, chat=message.chat, parse_entity=message.parse_entity, reply_text=AsyncMock(),
         )
-        update = SimpleNamespace(message=outgoing)
+        update = SimpleNamespace(message=outgoing, effective_user=outgoing.from_user,
+                                 effective_chat=SimpleNamespace(id=store.ADMIN_ID, type='private'))
         context = SimpleNamespace(bot=self.bot, user_data={})
         with patch.object(store._claim_free, 'text_input', AsyncMock(return_value=False)), \
              patch.object(store, '_set_product_emoji', AsyncMock(return_value=True)) as save, \
@@ -442,18 +443,15 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
     async def test_product_delivery_and_public_testimonial(self):
         self.engine.set_enabled(True)
         paket = {'nama': 'GB BASIC', 'emoji': '📦', 'harga': 5000, 'link': 'https://example.test/akses'}
-        with patch.object(store, 'generate_group_link', AsyncMock(return_value=None)), \
-             patch.object(store, 'set_buyer_msg_id', AsyncMock()) as save:
-            link, group = await store._send_buyer_product_link(self.bot, 100, 'order', paket, 5000, 'Dibayar')
-        self.assertFalse(group)
-        self.assertEqual(link, paket['link'])
-        save.assert_awaited_once_with('order', 1)
+        message = await store._send_buyer_product_link(self.bot, 100, 'order', paket, 5000, 'Dibayar')
+        self.assertEqual(message.message_id, 1)
+        link = paket['link']
         payload = self.request.calls[-1][1]
         self.assertTrue(payload['protect_content'])
         self.assertIn('<tg-emoji', payload['text'])
         self.assertIn(link, [b.get('url') for row in payload['reply_markup']['inline_keyboard'] for b in row])
 
-        order = {'order_id': 'order', 'status': 'completed', 'paket_id': 'basic', 'user_id': 100}
+        order = {'order_id': 'order', 'status': 'completed', 'paket_id': 'basic', 'user_id': 100, 'delivery_status': 'sent'}
         settings = {'testimoni_channel_id': '-100123', 'link_admin': 'https://example.test/admin'}
         self.engine.remember_chat(-100123, 'channel')
         with patch.object(PremiumEmojiBot, 'username', 'offline_bot'), \
@@ -596,9 +594,11 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
              patch.object(store, '_schedule_navigation_ack'), \
              patch.object(store, 'get_resend_order', AsyncMock(return_value=order)), \
              patch.object(store, 'get_resend_product', AsyncMock(return_value=product)), \
-             patch.object(store, 'set_sent_link', AsyncMock()) as save:
+             patch.object(store, 'is_banned', AsyncMock(return_value=False)), \
+             patch.object(store, '_order_transition', AsyncMock(side_effect=['lease', True, True])) as transition:
             await store.resend_group_link(update, context)
-        save.assert_awaited_once_with('order', product['link'])
+        self.assertEqual(transition.await_args_list[1].args[-1], product['link'])
+        self.assertEqual(transition.await_args.args[-1], 'sent')
         self.assertEqual(len(self.request.calls), 1)
         payload = self.request.calls[-1][1]
         self.assertTrue(payload['protect_content'])
@@ -726,7 +726,7 @@ class PremiumEmojiSettingsTests(unittest.IsolatedAsyncioTestCase):
         bot = make_bot(engine, request)
         query = SimpleNamespace(data='admpanel_emoji|on', answer=AsyncMock(), edit_message_text=AsyncMock())
         update = SimpleNamespace(effective_user=SimpleNamespace(id=store.ADMIN_ID),
-                                 effective_chat=SimpleNamespace(type='private'), callback_query=query)
+                                 effective_chat=SimpleNamespace(type='private', id=store.ADMIN_ID), callback_query=query)
         with session() as conn, conn.cursor() as cursor:
             cursor.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
             cursor.execute('CREATE TABLE IF NOT EXISTS products (paket_id TEXT PRIMARY KEY, emoji TEXT)')

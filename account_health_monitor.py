@@ -25,7 +25,7 @@ PREFIX = "am:"
 BACK = "admpanel_back"
 STATES = {
     "normal": "🟢 Normal", "frozen": "🔴 Frozen", "deactivated": "⚫ Deactivated",
-    "restricted": "🟠 Restricted", "spam_limited": "🟡 Spam Limited", "unknown": "⚪ Unknown",
+    "restricted": "🟠 Restricted", "spam_limited": "🟡 Spam Limited", "unknown": "⚪ Belum terkonfirmasi",
     "connected": "Terhubung", "disconnected": "🔵 Disconnected", "invalid": "🔑 Session Invalid",
     "valid": "Valid", "limited": "🟡 Spam Limited", "clear": "Tidak ada pembatasan terkonfirmasi",
     "lost": "Akses hilang", "left": "Keluar", "member": "Anggota", "admin": "Admin", "owner": "Pemilik",
@@ -220,6 +220,16 @@ def pagination(route, args, page, more):
     return [rows] if rows else []
 
 
+def spam_status_label(row):
+    evidence = row.get("spam_at")
+    expiry = row.get("spam_until")
+    if not evidence or fresh(evidence, 86400) != "aktual" or row.get("spam_check_reason") not in {None, "terkonfirmasi"}:
+        return state("unknown")
+    if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc):
+        return state("unknown")
+    return state(row.get("spam_status"))
+
+
 def panel(title, text="", rows=(), back=None):
     header = f"<b>{escape(title)}</b>\n========================"
     markup = list(rows)
@@ -229,8 +239,11 @@ def panel(title, text="", rows=(), back=None):
 
 
 class AccountMonitorPanel:
-    def __init__(self, owner, client, scope, ack, background_options):
+    def __init__(self, owner, client, scope, ack, background_options, *, lookup_grant=None, grant=None):
         self.owner = owner
+        self.lookup_grant = lookup_grant
+        self.grant = grant
+        self.actor_views = {}
         self.client = client
         self.scope = scope
         self.ack = ack
@@ -253,7 +266,7 @@ class AccountMonitorPanel:
         self.last_health = 0
 
     @classmethod
-    def from_env(cls, owner, scope, ack, background_options):
+    def from_env(cls, owner, scope, ack, background_options, *, lookup_grant=None):
         if os.environ.get("ACCOUNT_MONITOR_ENABLED") != "1":
             return None
         try:
@@ -261,24 +274,84 @@ class AccountMonitorPanel:
         except (KeyError, ValueError):
             logger.warning("Integrasi Account Monitor dilewati karena konfigurasi belum lengkap.")
             return None
-        return cls(owner, client, scope, ack, background_options)
+        return cls(owner, client, scope, ack, background_options, lookup_grant=lookup_grant)
 
     def register(self, app):
-        app.add_handler(CallbackQueryHandler(self.callback, pattern=r"^am:"))
-        app.add_handler(CommandHandler("monitor_input", self.message))
+        app.add_handler(CallbackQueryHandler(self.route_callback, pattern=r"^am:"))
+        app.add_handler(CommandHandler("monitor_input", self.route_message))
         panel = self
 
         class PanelReply(filters.MessageFilter):
             def filter(self, message):
-                return bool(panel.prompt and message.reply_to_message
-                            and message.reply_to_message.message_id == panel.prompt[0]
-                            and panel.prompt[3].message.chat_id == message.chat_id
-                            and panel.prompt[4] == panel.view_version and panel.prompt[5] > monotonic())
+                view = panel if message.chat_id == panel.owner else panel.actor_views.get(message.chat_id)
+                prompt = view.prompt if view else None
+                return bool(prompt and message.reply_to_message
+                            and message.reply_to_message.message_id == prompt[0]
+                            and prompt[3].message.chat_id == message.chat_id
+                            and prompt[4] == view.view_version and prompt[5] > monotonic())
 
         app.add_handler(MessageHandler(
-            filters.User(self.owner) & filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & PanelReply(),
-            self.reply_input,
+            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & PanelReply(), self.route_reply,
         ))
+
+    async def actor_view(self, update):
+        user, chat = update.effective_user, update.effective_chat
+        if not user or not chat or chat.type != "private" or chat.id != user.id:
+            return None
+        if user.id == self.owner:
+            return self
+        grant = await self.lookup_grant(user.id) if self.lookup_grant else None
+        existing = self.actor_views.get(user.id)
+        if existing and existing.grant != grant:
+            await self.revoke_actor(user.id, existing.grant)
+            existing = None
+        if grant and existing is None:
+            existing = AccountMonitorPanel(user.id, self.client, self.scope, self.ack, self.background_options,
+                                           lookup_grant=self.lookup_grant, grant=grant)
+            self.actor_views[user.id] = existing
+        return existing
+
+    async def route_callback(self, update, context):
+        view = await self.actor_view(update)
+        if view:
+            await view.callback(update, context)
+        else:
+            await self.ack(update.callback_query, "⛔ Akses ditolak.")
+
+    async def route_message(self, update, context):
+        view = await self.actor_view(update)
+        if view:
+            await view.message(update, context)
+
+    async def route_reply(self, update, context):
+        view = await self.actor_view(update)
+        if view:
+            await view.reply_input(update, context)
+
+    def leave(self, actor_id):
+        view = self if self.owner == actor_id else self.actor_views.get(actor_id)
+        if view:
+            view.view_version += 1
+            view.prompt = None
+            if view.refresh_task and not view.refresh_task.done():
+                view.refresh_task.cancel()
+
+    async def revoke_actor(self, actor_id, grant):
+        view = self.actor_views.get(actor_id)
+        if view and view.grant == grant:
+            self.actor_views.pop(actor_id)
+            await view.stop_view()
+
+    async def grant_is_current(self):
+        return self.grant is None or await self.lookup_grant(self.owner) == self.grant
+
+    async def call(self, action, **fields):
+        if not await self.grant_is_current():
+            raise MonitorInput("Akses Account Monitor sudah dicabut.")
+        if self.grant and action in {"enroll_ticket", "enroll_qr_start"}:
+            action = {"enroll_ticket": "enroll_grant_ticket", "enroll_qr_start": "enroll_grant_qr_start"}[action]
+            fields["grant"] = self.grant
+        return await self.client.call(action, **fields)
 
     def authorized(self, update):
         return (update.effective_user is not None and update.effective_user.id == self.owner
@@ -304,7 +377,7 @@ class AccountMonitorPanel:
         if route == "qr_cancel":
             if args and re.fullmatch(r"[A-Za-z0-9_-]{43}", args[0]):
                 try:
-                    await self.client.call("enroll_qr_cancel", flow=args[0])
+                    await self.call("enroll_qr_cancel", flow=args[0])
                     if args[0] != self.qr_flow and query.message:
                         await self.delete_enrollment_message(context.bot, query.message.message_id)
                 except (MonitorInput, MonitorPaused, MonitorUnavailable) as exc:
@@ -335,13 +408,13 @@ class AccountMonitorPanel:
                     fields = {"kind": "account" if args[0] == "a" else "peer",
                               "ids": sorted(self.view_state(key)["selected"])}
                     destination = ("picks", args)
-                request = await self.client.call("run_start", **fields)
+                request = await self.call("run_start", **fields)
                 if len(self.run_back) >= 20:
                     self.run_back.pop(next(iter(self.run_back)))
                 self.run_back[request["run"]] = destination
                 route, args = "run", [str(request["run"]), "0"]
             if route == "spamcheck":
-                await self.client.call("read_spam", id=int(args[0]))
+                await self.call("read_spam", id=int(args[0]))
                 route = "spam"
             text, markup = await self.render(route, args)
         except (MonitorUnavailable, MonitorInput, MonitorPaused) as exc:
@@ -367,26 +440,29 @@ class AccountMonitorPanel:
                     raise
 
     async def render(self, route, args):
-        call = self.client.call
+        call = self.call
         home = button("⬅️ Account Monitor", "home")
         arg = args[0] if args else None
 
         if route == "home":
             rows = [
-                [button("👥 Kelola Akun", "accounts", "account", 0), button("🔄 Periksa semua", "checkall")],
-                [button("⚠️ Incident Center", "incidents", "all", 0)],
-                [button("📡 Channel & Group Monitor", "accounts", "peers", 0)],
-                [button("📜 Riwayat Status", "accounts", "history", 0), button("📝 Appeal Manager", "accounts", "appeals", 0)],
-                [button("🔔 Pusat notifikasi", "notices", "all", 0), button("🖥 Diagnostik", "system")],
-                [button("⚙️ Pengaturan", "settings")],
+                [button("🔄 Periksa semua", "checkall")],
+                [button("👥 Kelola Akun", "accounts", "account", 0),
+                 button("📡 Grup & Channel", "accounts", "peers", 0)],
+                [button("⚠️ Incident Center", "incidents", "all", 0),
+                 button("📜 Riwayat Status", "accounts", "history", 0)],
+                [button("📝 Appeal Manager", "accounts", "appeals", 0),
+                 button("🔔 Pusat notifikasi", "notices", "all", 0)],
+                [button("⚙️ Pengaturan", "settings"), button("🖥 Diagnostik", "system")],
             ]
             try:
                 summary = await call("summary")
                 counts = " • ".join(f"{escape(state(key))} {value}" for key, value in summary["counts"].items())
                 text = f"<b>{summary['total']} akun</b> · {summary.get('peers', 0)} channel &amp; grup\n{counts or 'Belum ada akun'}"
                 if "automatic" in summary:
-                    text += f"\nGlobal {yn(summary['automatic'])} · Individual {summary['enabled']}/{summary['total']}"
-                    text += f"\nChannel {yn(summary['channels'])} · Kill Switch {yn(summary['kill_switch'])}"
+                    text += f"\nOtomatis global {yn(summary['automatic'])} · Akun diaktifkan {summary['enabled']}/{summary['total']}"
+                    text += f"\nOtomatis grup/channel {yn(summary['channels'])} · Kill Switch {yn(summary['kill_switch'])}"
+                    text += "\nPemeriksaan manual dijeda." if summary["kill_switch"] else "\nPemeriksaan manual tersedia."
                     text += f"\nInsiden aktif {summary['open_incidents']}"
                 text += f"\nTerakhir diperiksa {fmt_time(summary['latest'])}"
             except (MonitorUnavailable, MonitorPaused) as exc:
@@ -483,7 +559,7 @@ class AccountMonitorPanel:
 
     async def account_page(self, route, args):
         account_id = int(args[0])
-        call = self.client.call
+        call = self.call
         back = button("⬅️ Kelola Akun", "accounts", "account", 0)
         if route == "toggle":
             await call("toggle", id=account_id, value=int(args[1]))
@@ -540,7 +616,9 @@ class AccountMonitorPanel:
             f"User ID <code>{row['user_id']}</code>\n\n"
             f"Terbaru {escape(current)} · {fmt_time(row['checked_at'])}\n"
             f"Terkonfirmasi {last_status} · {fmt_time(row['health_at'])} ({fresh(row['health_at'], freshness)})\n"
-            f"Koneksi {escape(state(row['connection']))} · Sesi {escape(state(row['auth']))}\n"
+            f"Sesi Telegram {escape(state(row['auth']))}\n"
+            f"Koneksi {escape(state(row['connection']))}\n"
+            f"@SpamBot · {escape(spam_status_label(row))}\n"
             f"Global {yn(settings['automatic'])} · Individual {yn(row['enabled'])} · Kill Switch {yn(settings['kill_switch'])}\n"
             f"Interval {interval} menit {'(individual)' if row.get('interval_minutes') else '(global)'}\n"
             f"Pemeriksaan berikutnya {fmt_time(row.get('next_check')) if active else 'Dijeda'}"
@@ -572,7 +650,7 @@ class AccountMonitorPanel:
 
     async def peer_page(self, route, args):
         item_id = int(args[0])
-        call = self.client.call
+        call = self.call
         back = button("⬅️ Pilih akun", "accounts", "peers", 0)
         if route == "peers":
             return await self.selection_page("picks", ["p", str(item_id), "saved"])
@@ -604,7 +682,7 @@ class AccountMonitorPanel:
         fields = {"id": account_id, "days": days, "status": status, "page": page}
         if peer_id is not None:
             fields["peer"] = peer_id
-        result = await self.client.call("history", **fields)
+        result = await self.call("history", **fields)
         lines = []
         for row in result["rows"]:
             duration = ""
@@ -634,7 +712,7 @@ class AccountMonitorPanel:
         return panel("📜 Riwayat Status", "\n\n".join(lines) or "Belum ada perubahan dalam periode ini.", rows, back)
 
     async def incident_page(self, route, args):
-        call = self.client.call
+        call = self.call
         back = button("⬅️ Account Monitor", "home")
         if route == "incidents":
             category, page = args[0], int(args[1])
@@ -665,11 +743,11 @@ class AccountMonitorPanel:
     async def appeal_page(self, route, args):
         account_id = int(args[0])
         if route == "appealstate":
-            result = await self.client.call("appeal_update", id=account_id, status=args[1])
+            result = await self.call("appeal_update", id=account_id, status=args[1])
             page = 0
         else:
             page = int(args[1])
-            result = await self.client.call("appeals", id=account_id, page=page)
+            result = await self.call("appeals", id=account_id, page=page)
         info = result["account"]
         history = "\n".join(f"{fmt_time(item['recorded_at'])} • {escape(APPEALS.get(item['status'], item['status']))}"
                             f" • Pengajuan {fmt_time(item['submitted_at'])}" for item in result["rows"])
@@ -686,7 +764,7 @@ class AccountMonitorPanel:
         return panel("📝 Appeal Manager", content, rows, button("⬅️ Account Monitor", "home"))
 
     async def settings_page(self, route, args):
-        call = self.client.call
+        call = self.call
         home = button("⬅️ Account Monitor", "home")
         back = button("⬅️ Pengaturan", "settings")
         if route == "set":
@@ -700,7 +778,7 @@ class AccountMonitorPanel:
                     for key, name in CATEGORIES.items()]
             rows.insert(0, [button(f"Instant Notification · {yn(settings['notifications'])}", "set",
                                    "notifications", int(not settings["notifications"]))])
-            return panel("🔔 Notifikasi", "", rows, home)
+            return panel("🔔 Notifikasi", "", rows, back)
         if route == "interval":
             rows = [[button(f"{value} menit", "set", "interval_minutes", value) for value in (5, 15, 30, 60)]]
             return panel("⏱ Interval monitoring",
@@ -729,7 +807,7 @@ class AccountMonitorPanel:
         outcomes = {None: "Dalam antrean", "sent": "Terkirim", "failed": "Gagal", "retry": "Akan dicoba lagi",
                     "queue_full": "Antrean penuh", "expired": "Kedaluwarsa", "uncertain": "Pengiriman belum terkonfirmasi", "sending": "Mengirim"}
         if route == "notice":
-            item = await self.client.call("notification_detail", id=int(args[0]))
+            item = await self.call("notification_detail", id=int(args[0]))
             rows = []
             if item["peer_id"]:
                 rows.append([button("Buka detail channel/grup", "peer", item["peer_id"])])
@@ -739,7 +817,7 @@ class AccountMonitorPanel:
                          f"{fmt_time(item['created_at'])} · {outcomes.get(item['outcome'], '—')}\n\n{escape(item['text'][:1600])}",
                          rows, button("⬅️ Kembali", "notices", args[1], args[2]))
         mode, page = args[0], int(args[1])
-        result = await self.client.call("notification_list", mode=mode, page=page)
+        result = await self.call("notification_list", mode=mode, page=page)
         rows = [[button(f"{CATEGORIES.get(row['category'], row['category'])} · {outcomes.get(row['outcome'], '—')}"[:62],
                         "notice", row["id"], mode, page)] for row in result["rows"]]
         rows += pagination("notices", (mode,), page, result["next"])
@@ -786,7 +864,7 @@ class AccountMonitorPanel:
         if route == "pickclear":
             selected.clear()
         if route == "pickall":
-            data = await self.client.call(action, select_all=True, **fields)
+            data = await self.call(action, select_all=True, **fields)
             available = list(dict.fromkeys([*sorted(selected), *data["ids"]]))
             limit = data["limit"] if not accounts and mode == "add" else 120 if not accounts else 50
             if len(available) > limit:
@@ -812,13 +890,13 @@ class AccountMonitorPanel:
         if route == "picktoggle":
             if not selected:
                 raise MonitorInput("Centang akun terlebih dahulu.")
-            result = await self.client.call("batch_accounts", ids=sorted(selected), value=int(values[0]))
+            result = await self.call("batch_accounts", ids=sorted(selected), value=int(values[0]))
             feedback = f"✅ Pengaturan {result['updated']} akun diperbarui.\n"
             selected.clear()
         if route == "picksave":
             if not selected:
                 raise MonitorInput("Centang channel atau grup terlebih dahulu.")
-            result = await self.client.call("save_peers", id=account_id, ids=sorted(selected))
+            result = await self.call("save_peers", id=account_id, ids=sorted(selected))
             feedback = f"✅ {result['added']} item ditambahkan.\n"
             selected.clear()
         if route == "pickremove":
@@ -834,19 +912,19 @@ class AccountMonitorPanel:
             if confirmation != (account_id, frozenset(selected)):
                 raise MonitorInput("Pilihan berubah. Ulangi konfirmasi.")
             self.confirm_remove = None
-            result = await self.client.call("remove_peers", id=account_id, ids=sorted(selected))
+            result = await self.call("remove_peers", id=account_id, ids=sorted(selected))
             feedback = f"✅ {result['removed']} item dihapus dari monitor.\n"
             selected.clear()
             state_view["page"] = 0
         if route == "pickdiscover":
-            result = await self.client.call("discover", id=account_id)
+            result = await self.call("discover", id=account_id)
             if result["queued"]:
                 feedback = "⏳ Telegram sedang memuat daftar. Halaman akan diperbarui otomatis.\n"
         page = state_view["page"]
-        result = await self.client.call(action, page=page, **fields)
+        result = await self.call(action, page=page, **fields)
         if page and not result["rows"]:
             page = state_view["page"] = 0
-            result = await self.client.call(action, page=0, **fields)
+            result = await self.call(action, page=0, **fields)
         rows = []
         for row in result["rows"]:
             item_id = row["id"]
@@ -910,7 +988,7 @@ class AccountMonitorPanel:
     async def run_page(self, args, data=None):
         run, page = int(args[0]), int(args[1])
         if data is None:
-            data = await self.client.call("run_status", id=run, page=page)
+            data = await self.call("run_status", id=run, page=page)
         complete = data["success"] + data["failure"]
         heading = "⏳ Pemeriksaan berlangsung" if data["pending"] else "✅ Pemeriksaan selesai"
         if data.get("paused") and data["pending"]:
@@ -931,38 +1009,49 @@ class AccountMonitorPanel:
             rows.append([button("Buka detail", "account" if data["kind"] == "account" else "peer", row["target_id"])])
         rows += pagination("run", (run,), page, data["next"])
         if data["pending"]:
-            rows.append([button("🔄 Lanjutkan pembaruan", "run", run, page)])
+            rows.append([button("🔄 Refresh", "run", run, page)])
         return panel(heading, text + ("\n\n" + "\n\n".join(lines) if lines else ""), rows,
                      button("⬅️ Kembali", "runback", run))
 
     async def refresh_panel(self, query, route, args, version):
-        for _ in range(30):
-            await asyncio.sleep(4)
+        interval = 3
+        failures = 0
+        while self.view_version == version:
+            await asyncio.sleep(interval)
             if self.view_version != version:
                 return
             try:
                 if route == "run":
-                    result = await self.client.call("run_status", id=int(args[0]), page=int(args[1]))
-                    pending = result["pending"] and not result.get("paused")
-                elif route in {"picks", "pickdiscover"}:
-                    row = await self.client.call("account", id=int(args[1]))
-                    pending = row["discover"] and not row["flood_until"]
+                    result = await self.call("run_status", id=int(args[0]), page=int(args[1]))
+                    pending = bool(result["pending"])
+                    if result.get("paused"):
+                        interval = 35
+                    elif pending and result["deferred"] == result["pending"]:
+                        interval = 20
+                    else:
+                        interval = 6 if pending else 3
+                    view = await self.run_page(args, result)
                 else:
-                    row = await self.client.call("account", id=int(args[0]))
-                    pending = row["spam_pending"] and not row["flood_until"]
+                    discover = route == "pickdiscover"
+                    row = await self.call("account", id=int(args[1] if discover else args[0]))
+                    pending = bool(row.get("discover" if discover else "spam_pending"))
+                    interval = 20 if row.get("flood_until") else 6
+                    view = await self.render("picks" if discover else route, args)
                 if self.view_version != version:
                     return
-                if route == "run" or not pending:
-                    if route == "run":
-                        text, markup = await self.run_page(args, result)
-                    else:
-                        text, markup = await self.render("picks" if route == "pickdiscover" else route, args)
-                    if self.view_version != version:
-                        return
-                    await self.edit(query, text, markup)
+                await self.edit(query, *view)
+                failures = 0
                 if not pending:
                     return
-            except (MonitorUnavailable, MonitorInput, MonitorPaused, TelegramError):
+            except (MonitorUnavailable, RetryAfter, MonitorPaused, TelegramError) as exc:
+                if isinstance(exc, (BadRequest, Forbidden)):
+                    return
+                failures += 1
+                cooldown = getattr(exc, "retry_after", 0)
+                if hasattr(cooldown, "total_seconds"):
+                    cooldown = cooldown.total_seconds()
+                interval = max(min(60, 3 * 2 ** min(failures, 5)), cooldown)
+            except (MonitorInput, ValueError, KeyError, TypeError):
                 return
 
     def set_prompt(self, prompt, route, args, query):
@@ -1012,18 +1101,18 @@ class AccountMonitorPanel:
             elif field in {"alias", "account_interval"}:
                 account_id = int(args[0])
                 fields = {"alias": value} if field == "alias" else {"value": int(value)}
-                await self.client.call(field, id=account_id, **fields)
+                await self.call(field, id=account_id, **fields)
                 route, target = "account", args
             elif field == "appeal":
-                await self.client.call("appeal_update", id=int(args[0]), status="submitted", submitted_at=value)
+                await self.call("appeal_update", id=int(args[0]), status="submitted", submitted_at=value)
                 route, target = "appeals", [args[0], "0"]
             elif field == "daily":
                 hour, minute = map(int, value.split(":"))
-                await self.client.call("report_time", hour=hour, minute=minute)
+                await self.call("report_time", hour=hour, minute=minute)
                 route, target = "settings", []
             else:
                 name = {"interval": "interval_minutes", "retention": "retention_days", "clients": "max_clients"}.get(field, field)
-                await self.client.call("setting", key=name, value=int(value))
+                await self.call("setting", key=name, value=int(value))
                 route, target = "settings", []
             text, markup = await self.render(route, target)
             await self.edit(query, text, markup)
@@ -1046,7 +1135,7 @@ class AccountMonitorPanel:
         async with self.qr_start_lock:
             if self.qr_runner is not None and not self.qr_runner.done():
                 raise MonitorInput("Selesaikan atau batalkan QR yang masih aktif.")
-            result = await self.client.call("enroll_qr_start", **fields)
+            result = await self.call("enroll_qr_start", **fields)
             key = result.get("flow")
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
                 raise MonitorUnavailable(UNAVAILABLE)
@@ -1068,7 +1157,7 @@ class AccountMonitorPanel:
         try:
             while monotonic() < deadline:
                 try:
-                    reply = await self.client.call("enroll_qr_status", flow=key, revision=revision)
+                    reply = await self.call("enroll_qr_status", flow=key, revision=revision)
                     retry_count = 0
                 except MonitorUnavailable:
                     retry_count += 1
@@ -1157,25 +1246,25 @@ class AccountMonitorPanel:
                 item, value = values.split(maxsplit=1)
                 account_id = int(item)
                 if action == "alias":
-                    await self.client.call("alias", id=account_id, alias=value)
+                    await self.call("alias", id=account_id, alias=value)
                 if action == "spam":
                     fields = [part.strip() or None for part in value.split("|")]
                     if len(fields) > 3:
                         raise ValueError
                     fields += [None] * (3 - len(fields))
-                    await self.client.call("spam", id=account_id, status=fields[0], kind=fields[1], until=fields[2])
+                    await self.call("spam", id=account_id, status=fields[0], kind=fields[1], until=fields[2])
                 if action == "appeal":
                     status, submitted_at = value.split(maxsplit=1)
-                    await self.client.call("appeal_update", id=account_id, status=status, submitted_at=submitted_at)
+                    await self.call("appeal_update", id=account_id, status=status, submitted_at=submitted_at)
             elif action == "daily":
                 hour, minute = (int(number) for number in values.split(":"))
-                await self.client.call("report_time", hour=hour, minute=minute)
+                await self.call("report_time", hour=hour, minute=minute)
             else:
                 setting = {"interval": "interval_minutes", "retention": "retention_days", "concurrency": "concurrency",
                            "clients": "max_clients"}.get(action)
                 if setting is None:
                     raise ValueError
-                await self.client.call("setting", key=setting, value=int(values))
+                await self.call("setting", key=setting, value=int(values))
             text = "✅ Pengaturan Account Monitor tersimpan."
         except (MonitorInput, MonitorPaused, MonitorUnavailable) as exc:
             text = str(exc)
@@ -1189,13 +1278,18 @@ class AccountMonitorPanel:
     def start(self, bot):
         self.task = asyncio.create_task(self._notifier(bot), name="account-monitor-notifications")
 
-    async def stop(self):
+    async def stop_view(self):
         if self.refresh_task and not self.refresh_task.done():
             self.refresh_task.cancel()
             await asyncio.gather(self.refresh_task, return_exceptions=True)
         if self.qr_runner is not None and not self.qr_runner.done():
             self.qr_runner.cancel()
             await asyncio.gather(self.qr_runner, return_exceptions=True)
+    async def stop(self):
+        await self.stop_view()
+        for view in list(self.actor_views.values()):
+            await view.stop_view()
+        self.actor_views.clear()
         if self.task is not None:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)

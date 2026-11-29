@@ -310,7 +310,7 @@ TOKEN = os.environ.get("BOT_TOKEN")
 _ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 APP_ENV = os.environ.get("APP_ENV") or os.environ.get("ENV") or "development"
-BOT_RELEASE = "2026-11-30-hyper-store-operations"
+BOT_RELEASE = "2026-11-30-hyper-store-pre-release"
 _PROCESS_STARTED = _time.monotonic()
 _PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 
@@ -1466,7 +1466,7 @@ async def _autogopay_create_transaction_detailed(amount: int):
                 result = await _read_json_response(response)
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
                     _autogopay_record_failure()
-                    logger.error(f"[AUTOGOPAY] Gagal generate QRIS HTTP {response.status}: {result}")
+                    logger.error("[AUTOGOPAY] Gagal generate QRIS HTTP %s", response.status)
                     failure_data = _extract_autogopay_data(result)
                     uncertain = (
                         response.status >= 500
@@ -1480,7 +1480,7 @@ async def _autogopay_create_transaction_detailed(amount: int):
                 data = _extract_autogopay_data(result)
                 normalized = _normalize_autogopay_transaction(data, amount)
                 if not normalized.get("provider_transaction_id") or not normalized.get("qr_string"):
-                    logger.error(f"[AUTOGOPAY] Respons generate tidak lengkap: {result}")
+                    logger.error("[AUTOGOPAY] Respons generate tidak lengkap")
                     _autogopay_record_failure()
                     return None, "uncertain"
                 _autogopay_record_success()
@@ -1521,12 +1521,12 @@ async def _autogopay_create_shopeepay_transaction(amount: int):
             ) as response:
                 result = await _read_json_response(response)
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    logger.error(f"[SHOPEEPAY] Gagal generate QRIS HTTP {response.status}: {result}")
+                    logger.error("[SHOPEEPAY] Gagal generate QRIS HTTP %s", response.status)
                     return None
                 data = _extract_autogopay_data(result)
                 normalized = _normalize_shopeepay_transaction(data, amount)
                 if not normalized.get("provider_transaction_id") or not normalized.get("qr_string"):
-                    logger.error(f"[SHOPEEPAY] Respons generate tidak lengkap: {result}")
+                    logger.error("[SHOPEEPAY] Respons generate tidak lengkap")
                     return None
                 return normalized
     except asyncio.TimeoutError:
@@ -1662,7 +1662,7 @@ async def _autogopay_cancel_transaction(transaction_id: str):
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
                     if response.status == 429 or response.status >= 500:
                         _autogopay_record_failure()
-                    logger.warning(f"[AUTOGOPAY] Gagal cancel HTTP {response.status}: {result}")
+                    logger.warning("[AUTOGOPAY] Gagal cancel HTTP %s", response.status)
                     return None
                 _autogopay_record_success()
                 return result
@@ -1714,7 +1714,7 @@ async def cancel_transaction(order_id, amount=0):
     """Batalkan transaksi GoPay; ShopeePay tidak memiliki endpoint cancel di docs."""
     del amount
     order = await get_order_by_id(order_id)
-    if not order:
+    if not order or order.get('status') == 'completed' or order.get('payment_verified_at'):
         return None
     transaction_id = order.get("provider_transaction_id")
     if str(order.get("payment_provider") or "").lower() == "shopeepay":
@@ -1860,7 +1860,7 @@ def db_session_safe(retries=3, delay=0.15):
                 conn.rollback()
             except Exception:
                 pass
-        logger.error(f"[DB ERROR] Operasi database gagal: {e}", exc_info=True)
+        logger.error("[DB ERROR] Operasi database gagal (%s)", type(e).__name__)
         raise
     finally:
         if conn and _pool:
@@ -3302,7 +3302,8 @@ def get_completed_no_link_orders(user_id: int) -> list:
 @async_wrap_admin
 def _delivery_recovery_batch(after_id):
     with db_session_safe() as conn, conn.cursor() as cursor:
-        order_delivery.stale_dispatches(cursor)
+        if not after_id:
+            order_delivery.stale_dispatches(cursor)
         cursor.execute(
             f"""SELECT o.* FROM orders o LEFT JOIN products p ON p.paket_id=o.paket_id
                 WHERE o.id>%s AND o.order_id IS NOT NULL AND o.user_id IS NOT NULL
@@ -3310,9 +3311,7 @@ def _delivery_recovery_batch(after_id):
                 (
                   (o.delivery_status='uncertain' AND NOT o.delivery_review_notified)
                   OR (NOT {order_delivery.GRANTED}
-                      AND (o.payment_verified_at IS NOT NULL OR
-                           (o.provider_transaction_id IS NOT NULL AND o.harga_dibayar>0
-                            AND o.provider_status IN ('paid','settlement','success','completed')))
+                      AND o.payment_verified_at IS NOT NULL
                       AND (
                          COALESCE(o.delivery_status,'not_sent')='not_sent'
                          OR (o.delivery_status='preparing' AND o.delivery_updated_at < NOW() - INTERVAL '3 minutes')
@@ -4660,8 +4659,8 @@ async def _send_single_cooldown_notice(update: Update, context: ContextTypes.DEF
 
 # =================== AUTOGOPAY WEBHOOK SERVER ===================
 
-async def _apply_payment_evidence(order, amount, status, *, bot, expected_status="waiting"):
-    saved = await _order_transition(order_delivery.settle, order['order_id'], amount, status, expected_status=expected_status)
+async def _apply_payment_evidence(order, amount, status, *, bot):
+    saved = await _order_transition(order_delivery.settle, order['order_id'], amount, status)
     if not saved:
         return False
     _invalidate_order_caches(saved['user_id'])
@@ -4677,7 +4676,7 @@ async def _apply_payment_evidence(order, amount, status, *, bot, expected_status
             "⚠️ <b>DANA MASUK PADA ORDER NON-AKTIF</b>\n"
             f"Order: <code>{esc(saved['order_id'])}</code>\n"
             f"Nominal: {format_harga(amount)}\n"
-            "Periksa pembayaran ini secara manual."
+            "Cek invoice pengganti atau refund melalui /cari sebelum melepas akses."
         ), name=f"late-payment-{saved['order_id']}")
     return saved['status'] == 'completed'
 
@@ -4734,7 +4733,7 @@ async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Respons
     if payment_method == "QRIS_SHOPEEPAY":
         # Sebagian payload ShopeePay mengirim paid/order_status, bukan
         # transaction status settlement seperti GoPay.
-        if transaction.get("paid") is True or _safe_int(transaction.get("order_status"), 0) == 1:
+        if transaction.get("paid") is True or _payment_amount(transaction.get("order_status")) == 1:
             provider_status = "success"
     paid_amount = _payment_amount(transaction.get("amount"))
 
@@ -4761,14 +4760,14 @@ async def autogopay_webhook_handler(request: aio_web.Request) -> aio_web.Respons
     is_paid = (
         provider_status in {"settlement", "success", "paid"}
         or transaction.get("paid") is True
-        or _safe_int(transaction.get("order_status"), 0) == 1
+        or _payment_amount(transaction.get("order_status")) == 1
     )
     if normalize_autogopay_status(provider_status) in {'cancelled', 'expired'}:
         is_paid = False
     if expected_provider == "shopeepay":
         if "paid" in transaction and transaction.get("paid") is not True:
             is_paid = False
-        if "order_status" in transaction and _safe_int(transaction.get("order_status"), 0) != 1:
+        if "order_status" in transaction and _payment_amount(transaction.get("order_status")) != 1:
             is_paid = False
     if not is_paid:
         await update_order_provider_status(order["order_id"], provider_status)
@@ -5105,7 +5104,6 @@ async def post_shutdown(application: Application):
     if payment_tasks:
         await asyncio.gather(*payment_tasks, return_exceptions=True)
     _payment_tasks.clear()
-    _payment_task_orders.clear()
 
     blast_map = globals().get('_blast_tasks', {})
     blast_tasks = [task for task in list(blast_map.values()) if task and not task.done()]
@@ -6169,7 +6167,6 @@ async def ganti_paket_batal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =================== ASYNCIO MONITORING PAYMENT TASKS ===================
 
 _payment_tasks: dict = {}
-_payment_task_orders: dict = {}
 _payment_tasks_lock = None
 _current_bot = None
 
@@ -6179,12 +6176,9 @@ def _get_payment_tasks_lock() -> asyncio.Lock:
         _payment_tasks_lock = asyncio.Lock()
     return _payment_tasks_lock
 
-async def _stop_payment_task(user_id: int, order_id: str = None):
+async def _stop_payment_task(user_id: int, order_id: str):
     async with _get_payment_tasks_lock():
-        if order_id is not None and _payment_task_orders.get(user_id) != order_id:
-            return
-        task = _payment_tasks.pop(user_id, None)
-        _payment_task_orders.pop(user_id, None)
+        task = _payment_tasks.pop((user_id, order_id), None)
         if task and task is not asyncio.current_task() and not task.done():
             task.cancel()
     if task and task is not asyncio.current_task() and not task.done():
@@ -6203,25 +6197,15 @@ def _start_payment_task(bot, order_id: str, paket_id: str, user_id: int,
 async def _start_payment_task_async(bot, order_id: str, paket_id: str, user_id: int,
                                     user_name: str, amount: int, timeout_seconds: int = 1800,
                                     paket: dict = None):
-    old_task = None
+    key = (user_id, order_id)
     async with _get_payment_tasks_lock():
-        existing = _payment_tasks.get(user_id)
-        if existing and not existing.done() and _payment_task_orders.get(user_id) == order_id:
+        existing = _payment_tasks.get(key)
+        if existing and not existing.done():
             return
-        old_task = _payment_tasks.pop(user_id, None)
-        if old_task and not old_task.done():
-            old_task.cancel()
-        # Replace/create/store dilakukan dalam satu lock agar bootstrap ganda tidak membuat task yatim.
-        task = asyncio.create_task(
-            _payment_poll_loop(
-                bot, order_id, paket_id, user_id, user_name, amount, timeout_seconds, paket
-            ),
-            name=f"payment-poll-{order_id}"
+        _payment_tasks[key] = asyncio.create_task(
+            _payment_poll_loop(bot, order_id, paket_id, user_id, user_name, amount, timeout_seconds, paket),
+            name=f"payment-poll-{order_id}",
         )
-        _payment_tasks[user_id] = task
-        _payment_task_orders[user_id] = order_id
-    if old_task and old_task is not asyncio.current_task() and not old_task.done():
-        await asyncio.gather(old_task, return_exceptions=True)
 
 
 async def _ensure_payment_task_for_order(bot, order: dict, paket: dict, user_name: str):
@@ -6230,8 +6214,8 @@ async def _ensure_payment_task_for_order(bot, order: dict, paket: dict, user_nam
     if not user_id:
         return
     async with _get_payment_tasks_lock():
-        existing = _payment_tasks.get(user_id)
-        if existing and not existing.done() and _payment_task_orders.get(user_id) == order['order_id']:
+        existing = _payment_tasks.get((user_id, order['order_id']))
+        if existing and not existing.done():
             return
 
     expiry_dt = parse_provider_datetime(order.get('payment_expires_at'))
@@ -6273,7 +6257,9 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
     elapsed = 0
     try:
         order = await get_order_by_id(order_id)
-        transaction_id = (order or {}).get("provider_transaction_id")
+        if not order or order['status'] != 'waiting':
+            return
+        transaction_id = order.get("provider_transaction_id")
         payment_provider = str((order or {}).get("payment_provider") or "gopay").lower()
         last_provider_status = str((order or {}).get("provider_status") or "").lower()
         if not transaction_id:
@@ -6352,6 +6338,9 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
             return
         if amount:
             await cancel_transaction(order_id, amount)
+        expired = await _check_order_status(order_id)
+        if not expired or expired['status'] != 'expired':
+            return
         spawn_background(
             hapus_qris_buyer_lama(bot, order_id, user_id),
             name=f"cleanup-expired-qr-{order_id}"
@@ -6391,14 +6380,21 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
 
         spawn_background(_expired_admin_finalize(), name=f"expired-admin-{order_id}")
 
+    except (psycopg2.Error, psycopg2.pool.PoolError):
+        logger.warning("[PAYMENT] Poll transaksi tertunda karena database")
+        await asyncio.sleep(10)
+        remaining = max(1, int(timeout_seconds - (_time.monotonic() - started_at)))
+        asyncio.get_running_loop().call_soon(
+            _start_payment_task, bot, order_id, paket_id, user_id, user_name, amount, remaining, paket
+        )
     except asyncio.CancelledError:
         pass
     finally:
         current_task = asyncio.current_task()
         async with _get_payment_tasks_lock():
-            if _payment_tasks.get(user_id) is current_task:
-                _payment_tasks.pop(user_id, None)
-                _payment_task_orders.pop(user_id, None)
+            key = (user_id, order_id)
+            if _payment_tasks.get(key) is current_task:
+                _payment_tasks.pop(key, None)
 
 def _split_required_ids(requires_str: str) -> list:
     return [pid.strip() for pid in (requires_str or '').split(',') if pid.strip()]
@@ -6849,8 +6845,12 @@ def _order_delivery_markup(order):
         return InlineKeyboardMarkup([[InlineKeyboardButton(
             "Periksa Pengiriman", callback_data=f"dl|review|{order_id}"
         )]])
-    if order.get('status') == 'completed' and order.get('delivery_status') in ('failed', 'held'):
+    if order.get('status') == 'completed' and order.get('delivery_status') in (None, 'not_sent', 'failed', 'held') and not _previously_granted(order):
         return _admin_prereq_action_keyboard(order_id)
+    if order.get('status') in ('cancelled', 'rejected') and order.get('payment_verified_at'):
+        return InlineKeyboardMarkup([[InlineKeyboardButton(
+            "Tinjau Pembayaran Terlambat", callback_data=f"dl|late|{order_id}"
+        )]])
     return None
 
 
@@ -6861,6 +6861,25 @@ async def admin_delivery_review(update, context):
     await _fast_callback_ack(query)
     _, action, order_id = query.data.split('|')
     order = await get_order_by_id(order_id)
+    if action in ('late', 'release'):
+        if not order or order.get('status') not in ('cancelled', 'rejected') or not order.get('payment_verified_at'):
+            await _callback_feedback(query, context, "Tidak ada pembayaran terlambat yang menunggu tindakan.")
+            return
+        if action == 'late':
+            await query.edit_message_text(
+                "Pembayaran terverifikasi setelah pesanan ditutup. Pastikan buyer belum membayar invoice pengganti "
+                "dan pembayaran belum direfund sebelum memulihkan pesanan.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Pulihkan Pesanan Lunas", callback_data=f"dl|release|{order_id}")],
+                    [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_orders")],
+                ]),
+            )
+            return
+        saved = await _order_transition(order_delivery.complete_reviewed_payment, order_id)
+        if saved:
+            _invalidate_order_caches(saved['user_id'])
+            await query.edit_message_text("Pesanan lunas dipulihkan dan masuk antrean pengiriman.")
+        return
     if not order or order.get('delivery_status') != 'uncertain':
         await _callback_feedback(query, context, "Order ini sudah diperiksa atau statusnya berubah.")
         return
@@ -6912,6 +6931,13 @@ def _check_join_request_sync(user_id, chat_id, username=None):
 
 async def _has_paid_group_access(user_id, chat_id):
     _, allowed = await run_db(_check_join_request_sync, user_id, chat_id)
+    if allowed or _current_bot is None:
+        return allowed
+    # Paid products can also identify this same private group or channel by username.
+    chat = await _current_bot.get_chat(chat_id)
+    if not getattr(chat, 'username', None):
+        return False
+    _, allowed = await run_db(_check_join_request_sync, user_id, chat_id, chat.username)
     return allowed
 
 
@@ -7650,7 +7676,7 @@ async def _confirm_payment_as_admin(bot, order, *, expected_status):
         if not detail or detail.get('status') != 'completed' or detail.get('amount') != amount or amount <= 0:
             return False
         return await _apply_payment_evidence(order, amount, detail.get('provider_status') or 'settlement',
-                                             bot=bot, expected_status=expected_status)
+                                             bot=bot)
     # A pre-gateway pending order is the explicit manual verification flow.
     if expected_status == 'pending' and await mark_order_completed(order['order_id'], expected_status='pending'):
         await _process_completed_order_delivery(
@@ -8064,7 +8090,7 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @emoji_surface('admin')
 async def cmd_import_json(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_super_admin(update.message.from_user.id):
         return
     context.user_data['awaiting_json_import'] = True
     await update.message.reply_text(
@@ -8213,7 +8239,7 @@ def _import_json_data_sync(data: dict):
 
 @emoji_surface('admin')
 async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _private_actor(update) or not await is_admin(update.message.from_user.id, context):
+    if not _private_actor(update) or not await is_super_admin(update.message.from_user.id):
         return
     if not context.user_data.get('awaiting_json_import'):
         return
@@ -8242,7 +8268,11 @@ async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYP
         await status_msg.edit_text("❌ Format JSON tidak valid. Pastikan file berasal dari /export.")
         return
 
+    if not await is_super_admin(update.message.from_user.id):
+        await status_msg.edit_text("Akses import sudah dicabut.")
+        return
     result = await run_db_admin(_import_json_data_sync, data)
+    _invalidate_admin_ids_cache()
     _invalidate_products_cache()
     _settings_cache.clear()
     _banned_cache.clear()
@@ -9536,11 +9566,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             paket = await get_product(order['paket_id']) or {"emoji": "📦", "nama": order['paket_id'], "harga": 0}
             detail_text = await build_order_detail_text(order, paket)
-            await update.message.reply_text(
-                detail_text,
-                parse_mode="HTML",
-                reply_markup=back_orders_kb
-            )
+            delivery = _order_delivery_markup(order)
+            if delivery:
+                back_orders_kb = InlineKeyboardMarkup([*delivery.inline_keyboard, *back_orders_kb.inline_keyboard])
+            await update.message.reply_text(detail_text, parse_mode="HTML", reply_markup=back_orders_kb)
             return
 
         if context.user_data.get('awaiting_ban'):
@@ -10029,7 +10058,7 @@ async def admin_proses_order(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     order = dict(order)
     paket = await get_product(order["paket_id"]) or {"emoji": "📦", "nama": order["paket_id"], "harga": 0, "deskripsi": "-"}
-    trans = await get_transaction_detail(order["order_id"], paket["harga"]) if order["order_id"] else None
+    trans = await get_transaction_detail(order["order_id"], order.get("harga_dibayar") or paket["harga"]) if order["order_id"] else None
     durasi = hitung_durasi(order["waktu"])
 
     caption = (
@@ -10048,8 +10077,8 @@ async def admin_proses_order(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     keyboard = [
         [
-            InlineKeyboardButton("✅ Konfirmasi", callback_data=f"confirm_{user_id}"),
-            styled_button("❌ Tolak", style="danger",      callback_data=f"reject_{user_id}"),
+            InlineKeyboardButton("✅ Konfirmasi", callback_data=f"confirm_{user_id}|{order['id']}"),
+            styled_button("❌ Tolak", style="danger",      callback_data=f"reject_{user_id}|{order['id']}"),
         ],
         [styled_button("⬅️ Kembali", style="primary", callback_data="back_orders")]
     ]
@@ -10089,12 +10118,15 @@ async def admin_konfirmasi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    parts = query.data.split("_")
-    action = parts[0]
-    user_id = int(parts[1])
+    action, _, target = query.data.partition("_")
+    user, sep, row_id = target.partition("|")
+    if not sep or not user.isdigit() or not row_id.isdigit():
+        await query.edit_message_text("Buka kembali order dari menu Pending untuk konfirmasi.")
+        return
+    user_id = int(user)
 
     order = await run_db(_get_pending_order_sync, user_id)
-    if not order:
+    if not order or order['id'] != int(row_id):
         await query.edit_message_text("⚠️ Order tidak ditemukan atau sudah diproses.")
         return
 
@@ -10562,6 +10594,9 @@ async def admpanel_data_export(update: Update, context: ContextTypes.DEFAULT_TYP
 async def admpanel_data_import(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    if not await is_super_admin(query.from_user.id):
+        await _callback_feedback(query, context, "Import data hanya untuk Owner atau Super Admin.")
+        return
     context.user_data['awaiting_json_import'] = True
     await query.edit_message_text(
         "<b>📥 IMPORT DATA JSON</b>\n"
@@ -11644,9 +11679,8 @@ async def global_error_handler(update, context: ContextTypes.DEFAULT_TYPE):
     chat = getattr(update, 'effective_chat', None) if update is not None else None
     update_id = getattr(update, 'update_id', '-') if update is not None else '-'
     logger.error(
-        f"[UNHANDLED] update_id={update_id} user_id={getattr(user, 'id', '-')} "
-        f"chat_id={getattr(chat, 'id', '-')} error={error}",
-        exc_info=(type(error), error, error.__traceback__) if error else True,
+        "[UNHANDLED] update_id=%s user_id=%s chat_id=%s error_type=%s",
+        update_id, getattr(user, 'id', '-'), getattr(chat, 'id', '-'), type(error).__name__,
     )
 
 def _install_uvloop_if_available():
@@ -11778,7 +11812,7 @@ def main():
     app.add_handler(CallbackQueryHandler(handle_rate_back_stars, pattern="^rate_back_stars\\|"))
 
     # Admin Prerequisite Manual Handler
-    app.add_handler(CallbackQueryHandler(admin_delivery_review, pattern=r"^dl\|(review|yes|no)\|HFB-[0-9]+-[0-9]{14}-[A-Z0-9]{4}$"))
+    app.add_handler(CallbackQueryHandler(admin_delivery_review, pattern=r"^dl\|(review|yes|no|late|release)\|HFB-[0-9]+-[0-9]{14}-[A-Z0-9]{4}$"))
     app.add_handler(CallbackQueryHandler(admin_kirim_link_prereq, pattern="^admin_kirim_link_prereq\\|"))
 
     # Admin Testimonial Verification

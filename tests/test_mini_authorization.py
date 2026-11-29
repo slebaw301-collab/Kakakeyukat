@@ -48,8 +48,12 @@ class MiniAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 headers = signed_request(body) if valid_signature else {"Content-Type": "application/json"}
                 return await client.post(AUTH_PATH, headers=headers, data=body)
 
-            owner = await check(telegram_init(101))
+            body = json.dumps({"init_data": telegram_init(101)}).encode()
+            headers = signed_request(body)
+            owner = await client.post(AUTH_PATH, headers=headers, data=body)
             self.assertEqual((await owner.json())["role"], "owner")
+            replay = await client.post(AUTH_PATH, headers=headers, data=body)
+            self.assertEqual(replay.status, 401)
             super_admin = telegram_init(202)
             self.assertEqual((await (await check(super_admin)).json())["role"], "super_admin")
             self.assertEqual((await check(telegram_init(303))).status, 403)

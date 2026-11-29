@@ -158,10 +158,12 @@ class ClaimFree:
                             WHERE claim_free_backup_requests.event_at<EXCLUDED.event_at
                             OR (claim_free_backup_requests.event_at=EXCLUDED.event_at
                                 AND NOT EXCLUDED.requested)''', (chat, uid, event_at, requested))
-                    if action in ('has_backup_request', 'backup_request_unresolved'):
-                        c.execute("""SELECT requested, event_at BETWEEN NOW() - INTERVAL '30 minutes'
+                    if action in ('has_backup_request', 'backup_request_unresolved', 'has_backup_request_at'):
+                        chat, uid = args[:2]
+                        checked_at = args[2] if action == 'has_backup_request_at' else None
+                        c.execute("""SELECT requested, event_at BETWEEN COALESCE(%s,NOW()) - INTERVAL '30 minutes'
                                                AND NOW() + INTERVAL '1 minute' AS recent
-                                     FROM claim_free_backup_requests WHERE chat_id=%s AND user_id=%s""", args)
+                                     FROM claim_free_backup_requests WHERE chat_id=%s AND user_id=%s""", (checked_at,chat,uid))
                         row = c.fetchone()
                         return bool(row and row['requested'] and (row['recent'] or action == 'backup_request_unresolved'))
                     if action == 'toggle':
@@ -310,23 +312,23 @@ class ClaimFree:
             return FAILED
         if cfg.get('backup_join_request'):
             return (FAILED.replace('Kamu belum bergabung ke Grup/Channel Testimoni Hyper Store.',
-                                   'Pastikan sudah bergabung ke Testimoni dan menjadi member Backup, atau ajukan permintaan ke Backup lalu verifikasi dalam 30 menit.')
-                          .replace('Silakan bergabung terlebih dahulu,', 'Jika permintaan lama belum terdeteksi, batalkan dan ajukan kembali,'))
+                                   'Bergabung ke Testimoni. Untuk Backup, verifikasi dalam 30 menit setelah mengirim permintaan atau setelah admin menyetujui.')
+                          .replace('Silakan bergabung terlebih dahulu,', 'Jika permintaan masih pending, tunggu persetujuan admin atau hubungi admin Backup agar permintaannya bisa diperiksa. Setelah disetujui,'))
         return FAILED.replace('Kamu belum bergabung ke Grup/Channel Testimoni Hyper Store.',
                               'Kamu belum memenuhi semua syarat. Pastikan sudah bergabung ke Grup/Channel Testimoni dan Backup Hyper Store.')
 
-    async def verified_requirements(self, bot, cfg, uid, *, enforcement=False):
+    async def verified_requirements(self, bot, cfg, uid, *, enforcement=False, checked_at=None):
         if not await self.verified_member(bot, cfg['testi_chat'], uid):
             return False
         if cfg.get('backup_required'):
             if not cfg.get('backup_chat') or not cfg.get('backup_link'):
                 return False
             if cfg.get('backup_join_request'):
-                return await self.verified_backup_request(bot, cfg['backup_chat'], uid, enforcement=enforcement)
+                return await self.verified_backup_request(bot, cfg['backup_chat'], uid, enforcement=enforcement, checked_at=checked_at)
             return await self.verified_member(bot, cfg['backup_chat'], uid)
         return True
 
-    async def verified_backup_request(self, bot, chat, uid, *, enforcement=False):
+    async def verified_backup_request(self, bot, chat, uid, *, enforcement=False, checked_at=None):
         me, member = await asyncio.gather(bot.get_chat_member(chat, bot.id), bot.get_chat_member(chat, uid))
         if me.status != 'creator' and not (me.status == 'administrator' and getattr(me, 'can_invite_users', False)):
             raise ValueError('Bot memerlukan izin Undang Pengguna di Backup.')
@@ -337,6 +339,8 @@ class ClaimFree:
         if member.status != 'left':
             return False
         # Existing access is retained when an aged request has no observed resolution.
+        if checked_at is not None:
+            return await self.call('has_backup_request_at', chat, uid, checked_at)
         action = 'backup_request_unresolved' if enforcement else 'has_backup_request'
         return await self.call(action, chat, uid)
 
@@ -412,6 +416,10 @@ class ClaimFree:
         if not req:
             return False
         cfg = await self.config()
+        invite = req.invite_link
+        if (invite and (invite.name or '').startswith('Order-')
+                and getattr(getattr(invite, 'creator', None), 'id', None) == context.bot.id):
+            return False
         if cfg.get('backup_join_request') and cfg.get('backup_chat') == req.chat.id:
             # Keep backup requests pending; the host's paid handler would otherwise decline them.
             # Capture direct/public requests too (invite_link is optional).
@@ -421,7 +429,6 @@ class ClaimFree:
             except Exception as exc:
                 log.warning('[CLAIM FREE] backup request recording failed: %s', type(exc).__name__)
             return True
-        invite = req.invite_link
         if not invite:
             return False
         # Only feature-owned links are intercepted; existing paid handler is untouched.
@@ -440,7 +447,7 @@ class ClaimFree:
                        and row['config_version'] == cfg['version'] and cfg['enabled'])
             if allowed:
                 allowed = not await self.is_banned(uid) and await self.verified_requirements(
-                    context.bot, cfg, uid)
+                    context.bot, cfg, uid, checked_at=row.get('created_at'))
             if allowed:
                 # Refresh after API call so admin changes during verification fail closed.
                 fresh = await self.config()

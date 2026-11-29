@@ -10,21 +10,32 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_review_notified BOOLEAN NOT
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_hold_notified BOOLEAN NOT NULL DEFAULT FALSE;
 UPDATE orders SET delivery_status='uncertain', delivery_error='Hasil pengiriman lama belum terkonfirmasi'
 WHERE status='completed' AND (delivery_status='pending' OR sent_link='pending')
-  AND delivery_status IS DISTINCT FROM 'uncertain';
+  AND COALESCE(delivery_status,'not_sent') NOT IN ('dispatching','uncertain','sent');
 """
 
 GRANTED = "(COALESCE(delivery_status, '')='sent' OR COALESCE(sent_link, '') NOT IN ('', 'pending'))"
 
 
-def settle(cursor, order_id, amount, provider_status, *, expected_status="waiting"):
+def settle(cursor, order_id, amount, provider_status):
     cursor.execute(
         """UPDATE orders SET payment_verified_at=NOW(), provider_status=%s,
-                  status=CASE WHEN status=%s THEN 'completed' ELSE status END
+                  status=CASE WHEN status IN ('waiting','pending','expired') THEN 'completed' ELSE status END
            WHERE order_id=%s AND harga_dibayar=%s AND harga_dibayar>0
              AND provider_transaction_id IS NOT NULL AND payment_verified_at IS NULL
              AND status<>'completed'
            RETURNING *""",
-        (provider_status, expected_status, order_id, amount),
+        (provider_status, order_id, amount),
+    )
+    return cursor.fetchone()
+
+
+def complete_reviewed_payment(cursor, order_id):
+    cursor.execute(
+        """UPDATE orders SET status='completed'
+           WHERE order_id=%s AND status IN ('cancelled','rejected')
+             AND payment_verified_at IS NOT NULL AND provider_transaction_id IS NOT NULL
+           RETURNING *""",
+        (order_id,),
     )
     return cursor.fetchone()
 
@@ -54,7 +65,8 @@ def claim(cursor, order_id, user_id, mode):
 
 def dispatch(cursor, order_id, token, product, link):
     cursor.execute(
-        """UPDATE orders o SET delivery_status='dispatching', delivery_candidate=%s, delivery_updated_at=NOW()
+        """UPDATE orders o SET delivery_status='dispatching', delivery_candidate=%s, delivery_updated_at=NOW(),
+                   sent_link=COALESCE(NULLIF(o.sent_link,''),'pending')
            FROM products p
            WHERE o.order_id=%s AND o.delivery_token=%s AND o.delivery_status='preparing'
              AND p.paket_id=o.paket_id AND p.group_chat_id IS NOT DISTINCT FROM %s
@@ -68,13 +80,15 @@ def dispatch(cursor, order_id, token, product, link):
 def finish(cursor, order_id, token, status, *, error=None, message_id=None):
     cursor.execute(
         """UPDATE orders SET delivery_status=%s, delivery_error=%s,
-                  sent_link=CASE WHEN %s='sent' THEN delivery_candidate ELSE sent_link END,
+                  sent_link=CASE WHEN %s='sent' THEN delivery_candidate
+                                 WHEN %s='uncertain' THEN sent_link
+                                 ELSE NULLIF(sent_link,'pending') END,
                   buyer_msg_id=COALESCE(%s, buyer_msg_id),
                   delivery_candidate=CASE WHEN %s='uncertain' THEN delivery_candidate ELSE NULL END,
                   delivery_updated_at=NOW(),
                   delivery_token=NULL
            WHERE order_id=%s AND delivery_token=%s AND delivery_status IN ('preparing','dispatching')""",
-        (status, error, status, message_id, status, order_id, token),
+        (status, error, status, status, message_id, status, order_id, token),
     )
     return cursor.rowcount == 1
 

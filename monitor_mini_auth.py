@@ -1,4 +1,5 @@
 """Telegram Mini App identity and live Account Monitor authorization."""
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -58,6 +59,8 @@ def signed_request(secret, headers, body, now):
 
 
 def create_authorizer(bot_token, api_key, owner, lookup_grant):
+    used_nonces = OrderedDict()
+
     async def authorize(request):
         def respond(body, status=200):
             return web.json_response(body, status=status, headers={"Cache-Control": "no-store"})
@@ -68,6 +71,15 @@ def create_authorizer(bot_token, api_key, owner, lookup_grant):
         now = int(time())
         if not signed_request(api_key, request.headers, body, now):
             return respond({}, 401)
+        nonce = request.headers["X-Monitor-Nonce"]
+        while used_nonces and next(iter(used_nonces.values())) <= now:
+            used_nonces.popitem(last=False)
+        if nonce in used_nonces:
+            return respond({}, 401)
+        if len(used_nonces) >= 2048:
+            return respond({}, 503)
+        # Retain the nonce through the timestamp acceptance window, including clock skew.
+        used_nonces[nonce] = now + 61
         try:
             data = json.loads(body)
         except (ValueError, UnicodeError):

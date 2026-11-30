@@ -15,7 +15,7 @@ dan konfigurasi payment gateway.
 2. Ambil backup PostgreSQL pra-rilis untuk masing-masing database. Simpan salinan
    Account Monitor di lokasi terbatas karena memuat session Telegram terenkripsi.
    Simpan kunci enkripsi existing di penyimpanan rahasia terpisah. Catat titik backup,
-   jumlah tabel, dan hasil validasi. ZIP v4 diuji lokal dan tersedia dari kode review.
+   jumlah tabel, dan hasil validasi. ZIP v5 dan kompatibilitas restore v4 diuji lokal.
    Jika production masih memakai backup bot lama, ambil backup PostgreSQL lengkap
    dengan metode existing dan validasi hasilnya. Verifikasi dengan salinan terisolasi.
 3. Catat jumlah invoice waiting/pending, order completed yang belum jelas
@@ -51,7 +51,7 @@ dan konfigurasi payment gateway.
    OTP, 2FA, QR, discovery, dan join request. Verifikasi check manual saat otomatis OFF,
    Kill Switch, notifikasi Telegram dan reopen progres. Kembalikan toggle uji
    ke nilai sebelum smoke test.
-5. Verifikasi ZIP v4 dan riwayat backup. Bandingkan latency database dan Telegram,
+5. Verifikasi ZIP v5 dan riwayat backup. Bandingkan latency database dan Telegram,
    CPU/RAM, koneksi PostgreSQL, antrean, response 5xx/429, jumlah timeout, dan error
    webhook terhadap baseline. Cek lagi setelah 15–30 menit dan setelah siklus
    backup terjadwal. Pantau late payment dan delivery uncertain secara manual.
@@ -68,7 +68,7 @@ yang melakukan delivery selama rekonsiliasi jika ada indikasi duplikasi.
 ## Rollback antarmuka dan service Account Monitor
 
 Matikan ACCOUNT_MONITOR_MINI_APP pada Hyper Store terlebih dahulu. Panel chat dan
-notifikasi kembali ke jalur sebelumnya, sementara 17 revisi Hyper Store tetap aktif.
+notifikasi kembali ke jalur sebelumnya, sementara 18 revisi Hyper Store tetap aktif.
 Jika kegagalan ada di backend Account Monitor, kembali ke commit review 15 revisi
 yang mendukung Super Admin atau ke deployment sehat yang tercatat. Pertahankan
 database, session, dan kunci. Deployment lama sebelum review 15 revisi tetap bisa
@@ -181,3 +181,57 @@ melayani akses Owner, tetapi belum mendukung enrollment Super Admin.
   sequence, session, dan delivery marker saat rollback kode. Jika rollback juga
   melewati revisi 1–15, ikuti pemetaan delivery dan rekonsiliasi sesudah snapshot
   seperti langkah di atas.
+
+
+## User Registry dan audience broadcast
+
+1. Ambil backup dan catat status job broadcast serta jumlah penerima per status.
+   Mulai cutover saat tidak ada job berjalan. Pertahankan status sending/uncertain
+   agar hasil ambigu tidak dilepas ulang. Pada start pertama, bootstrap broadcast
+   membuat satu tabel registry dan satu indeks eligible. Migrasi lokal mengambil
+   ID dari orders, penerima broadcast privat yang terbukti, Claim Free privat dan
+   testimoni tertaut. Setting internal `user_registry_history_seeded` mencatat
+   backfill satu kali. Status dan data transaksi lama tetap tersimpan.
+2. Tambahkan bukti chat pribadi dari audit secara terpisah setelah Owner menyetujui
+   release dan operator memverifikasi file privat yang sudah diuji. Format adalah
+   array JSON berisi `user_id`, `first_seen`, dan `last_seen` dari sumber yang
+   membuktikan chat privat. Hindari log mentah, ID anggota grup, dan file yang
+   sumbernya tidak terverifikasi. Jangan masukkan bukti privat ke repository.
+   Jalankan secara terkontrol saat poller idle, sesudah skema baru tersedia, dan
+   simpan angka hasil tanpa ID pada catatan deployment.
+
+   ```bash
+   python - "$REGISTRY_EVIDENCE_FILE" <<'PY'
+   import json
+   import sys
+   from pathlib import Path
+   import bot
+   import user_registry
+
+   evidence = user_registry.historical_evidence(json.loads(Path(sys.argv[1]).read_text()))
+   bot.init_pool()
+   try:
+       with bot._blast_transaction() as cursor:
+           before = user_registry.statistics(cursor)["total"]
+           user_registry.import_evidence(cursor, evidence)
+           after = user_registry.statistics(cursor)["total"]
+       print(f"Input bukti {len(evidence)}, tambahan {after-before}, total registry {after}")
+   finally:
+       bot._pool.closeall()
+   PY
+   ```
+
+3. Verifikasi Panel Admin → Statistik Pengguna, jumlah preview setiap audiens,
+   dan registry akun uji yang hanya /start selama maintenance. Uji
+   /stop_broadcast, /resume_broadcast, pengguna diban, serta simulasi penolakan
+   permanen dan sementara di lingkungan aman. Pertahankan notifikasi transaksi.
+   Pengujian live memakai akun sendiri atau grup uji yang disetujui, tanpa
+   memulai job promosi massal. Pantau p95 /start dan katalog, pool, CPU/RAM,
+   volume database, laju enqueue, rate-limit Telegram dan status tidak pasti.
+4. Untuk rollback registry, jeda job aktif dan simpan ZIP v5 serta snapshot
+   database terbaru. Pertahankan tabel registry dan preferensi. Sebelum kembali
+   ke implementasi broadcast lama yang belum memeriksa opt-out dan reachability,
+   hentikan promosi. Lanjutkan hanya setelah versi yang menerapkan filter tersebut
+   kembali aktif. Pemulihan dari ZIP v4 membangun registry dari riwayat yang
+   tersedia. Gunakan ZIP v5/snapshot terbaru untuk mengembalikan preferensi dan
+   status registry yang telah dikumpulkan.

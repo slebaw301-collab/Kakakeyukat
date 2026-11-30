@@ -43,6 +43,7 @@ from contextlib import contextmanager, AsyncExitStack
 import telegram.error
 import database_backup
 import order_delivery
+import user_registry
 from gateway_health import GatewayCircuit
 from monitor_mini_auth import AUTH_PATH, create_authorizer
 from premium_emoji import (
@@ -53,7 +54,7 @@ from premium_emoji_slots import (
     emoji_scope, emoji_surface, slot_migration,
 )
 from premium_emoji_manager import EmojiManager
-from blast_payload import parse_buttons, button_lines, send_blast_payload, capture_blast_body, custom_emoji_count, blast_audience, resolve_destinations, resolve_destination, destination_from_membership, picker_page, picker_select, MAX_DESTINATIONS
+from blast_payload import parse_buttons, button_lines, send_blast_payload, capture_blast_body, custom_emoji_count, blast_audience, blast_user_mode, resolve_destinations, resolve_destination, destination_from_membership, picker_page, picker_select, MAX_DESTINATIONS
 from telegram import (
     Update, BotCommand, BotCommandScopeChat, BotCommandScopeDefault,
     InlineKeyboardButton as TelegramInlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
@@ -587,7 +588,11 @@ def _callback_trace_emit(trace):
 
 
 class CallbackTimingQueue(asyncio.Queue):
-    """Observe real updater enqueue/dequeue without changing queue capacity or delivery."""
+    """Record registry changes before the Telegram updater can confirm its offset."""
+    async def put(self, item):
+        await _record_private_registry_update(item)
+        await super().put(item)
+
     def put_nowait(self, item):
         result = super().put_nowait(item)
         trace = _new_callback_trace(item, 'queue')
@@ -4010,6 +4015,87 @@ def _private_actor(update):
                 and getattr(chat, "id", None) == user.id)
 
 
+# Hot private chat updates use a bounded, per-process cache. Await only durable changes.
+_REGISTRY_SEEN_INTERVAL = 300
+_REGISTRY_CACHE_LIMIT = 8192
+_registry_cache = OrderedDict()
+_registry_locks = weakref.WeakValueDictionary()
+_registry_write_slots = asyncio.Semaphore(4)
+_REGISTRY_PREFERENCE_COMMANDS = {'/stop_broadcast', '/resume_broadcast'}
+
+
+def _registry_save_sync(uid, profile, at, enabled=None):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        return user_registry.observe(cursor, uid, *profile, at, enabled)
+
+
+def _registry_user(update):
+    if not (getattr(update, 'message', None) or getattr(update, 'callback_query', None)):
+        return None
+    chat = getattr(update, 'effective_chat', None)
+    user = getattr(update, 'effective_user', None)
+    if (chat is not None and getattr(chat, 'type', None) == 'private' and user is not None and not getattr(user, 'is_bot', True)
+            and 0 < user.id < 2**52 and chat.id == user.id):
+        return user
+    return None
+
+
+def _registry_profile(user):
+    return ((user.username or '')[:64] or None, (user.full_name or '')[:256] or None)
+
+
+def _registry_recent(uid, profile):
+    entry = _registry_cache.get(uid)
+    return entry is not None and entry[0] == profile and _time.monotonic() < entry[1]
+
+
+async def _record_private_registry_update(update):
+    user = _registry_user(update)
+    if user is None:
+        return
+    uid = user.id
+    profile = _registry_profile(user)
+    if _registry_recent(uid, profile):
+        return
+    lock = _registry_locks.get(uid)
+    if lock is None:
+        lock = _registry_locks[uid] = asyncio.Lock()
+    async with lock:
+        if _registry_recent(uid, profile):
+            return
+        observed_at = now_utc()
+        try:
+            async with _registry_write_slots:
+                reachable = await run_db(_registry_save_sync, uid, profile, observed_at)
+        except (psycopg2.Error, psycopg2.pool.PoolError) as exc:
+            logger.warning('[USER REGISTRY] Penyimpanan ditunda (%s)', type(exc).__name__)
+            return
+        if reachable:
+            _registry_cache[uid] = (profile, _time.monotonic() + _REGISTRY_SEEN_INTERVAL)
+            _registry_cache.move_to_end(uid)
+            if len(_registry_cache) > _REGISTRY_CACHE_LIMIT:
+                _registry_cache.popitem(last=False)
+
+
+async def cmd_broadcast_preference(update, context):
+    user = _registry_user(update)
+    if user is None or not update.message:
+        return
+    command = update.message.text.split(maxsplit=1)[0].split('@', 1)[0].lower()
+    enabled = command == '/resume_broadcast'
+    try:
+        async with _registry_write_slots:
+            await run_db(_registry_save_sync, user.id, _registry_profile(user), now_utc(), enabled)
+    except (psycopg2.Error, psycopg2.pool.PoolError):
+        await update.message.reply_text("⚠️ Preferensi belum tersimpan. Coba ulang beberapa saat lagi.")
+        return
+    await update.message.reply_text(
+        ("✅ Kamu akan menerima broadcast promosi lagi." if enabled
+         else "✅ Broadcast promosi dihentikan. Ketik /resume_broadcast untuk menerima lagi.")
+        + "\nNotifikasi pembayaran dan akses tetap dikirim."
+    )
+
+
 def admin_callback(handler):
     @functools.wraps(handler)
     async def guarded(update, context, *args, **kwargs):
@@ -4215,6 +4301,10 @@ async def _intercept_maintenance(update) -> bool:
     message = _maintenance_message_target(update) if query is None else None
     if query is None and message is None:
         return False
+    if message is not None and _private_actor(update):
+        words = (getattr(message, 'text', None) or '').split(maxsplit=1)
+        if words and words[0].split('@', 1)[0].lower() in _REGISTRY_PREFERENCE_COMMANDS:
+            return False
     if not hit and not await is_maintenance():
         return False
     user = getattr(update, 'effective_user', None)
@@ -5022,6 +5112,8 @@ async def _configure_bot_commands(bot):
                 BotCommand("help",    "Bantuan penggunaan bot"),
                 BotCommand("riwayat", "Lihat riwayat ordermu"),
                 BotCommand("resend", "Kirim ulang link produk yang dibeli"),
+                BotCommand("stop_broadcast", "Berhenti menerima promosi"),
+                BotCommand("resume_broadcast", "Terima promosi lagi"),
             ],
             scope=BotCommandScopeDefault()
         ),
@@ -5177,7 +5269,7 @@ async def post_init(application: Application):
     )
     # Resource wajib siap sebelum polling; warmup, command setup, dan recovery
     # tidak lagi menahan update pertama setelah bot hidup.
-    await asyncio.gather(get_http_session(), init_async_db_pool())
+    await asyncio.gather(get_http_session(), init_async_db_pool(), _ensure_blast_schema())
     spawn_background(_post_init_warmup(application), name="post-init-warmup")
     await _load_premium_emoji(application.bot)
     spawn_background(_claim_free.reconciliation_loop(application.bot), name="claim-free-reconciliation")
@@ -8289,7 +8381,7 @@ def _import_json_data_sync(data: dict):
                     fail_t += 1
 
             for s in settings:
-                if s.get('key') in ('managed_groups',):
+                if s.get('key') in ('managed_groups', user_registry.MIGRATION_KEY):
                     continue
                 try:
                     c.execute(
@@ -8319,6 +8411,9 @@ def _import_json_data_sync(data: dict):
                     logger.error(f"[IMPORT] admin gagal: {e}")
                     fail_a += 1
 
+            if ok_o or ok_t:
+                user_registry.backfill(c)
+
     return ok_p, fail_p, ok_o, fail_o, ok_b, fail_b, ok_t, fail_t, ok_s, fail_s, ok_a, fail_a
 
 @emoji_surface('admin')
@@ -8345,7 +8440,7 @@ async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYP
         await status_msg.edit_text(f"❌ Gagal membaca file JSON: {esc(str(e))}", parse_mode="HTML")
         return
 
-    if not isinstance(data, dict) or data.get("version") == database_backup.VERSION:
+    if not isinstance(data, dict) or data.get("version") in database_backup.FULL_VERSIONS:
         await status_msg.edit_text("Backup lengkap dipulihkan menggunakan database_backup.py.")
         return
     if "products" not in data and "orders" not in data:
@@ -8355,6 +8450,7 @@ async def handle_json_document(update: Update, context: ContextTypes.DEFAULT_TYP
     if not await is_super_admin(update.message.from_user.id):
         await status_msg.edit_text("Akses import sudah dicabut.")
         return
+    await _ensure_blast_schema()
     result = await run_db_admin(_import_json_data_sync, data)
     _invalidate_admin_ids_cache()
     _invalidate_products_cache()
@@ -8694,6 +8790,7 @@ def _blast_schema_sync():
         )""")
         c.execute("""CREATE INDEX IF NOT EXISTS broadcast_recipient_queue
             ON broadcast_recipients(job_id, status, user_id)""")
+        user_registry.migrate(c)
 
 
 async def _ensure_blast_schema():
@@ -8819,12 +8916,7 @@ def _blast_create_sync(admin_id, body, nonce, payload=None):
         # Freeze the explicit audience; negative chat IDs share the durable queue.
         inserted = 0
         if buyers:
-            c.execute("""INSERT INTO broadcast_recipients(job_id,user_id)
-                SELECT %s, o.user_id FROM orders o
-                WHERE o.user_id>0 AND NOT EXISTS
-                    (SELECT 1 FROM banned_users b WHERE b.user_id=o.user_id)
-                GROUP BY o.user_id ON CONFLICT DO NOTHING""", (job_id,))
-            inserted += c.rowcount
+            inserted += user_registry.enqueue(c, blast_user_mode(payload), job_id)
         for chat_id in destinations:
             c.execute("""INSERT INTO broadcast_recipients(job_id,user_id)
                 VALUES (%s,%s) ON CONFLICT DO NOTHING""", (job_id, chat_id))
@@ -8866,17 +8958,27 @@ def _blast_claim_sync(job_id, token):
             AND (retry_until IS NULL OR retry_until<=NOW()) FOR UPDATE""", (job_id, token))
         if not c.fetchone():
             return None
-        c.execute("""SELECT user_id, attempts FROM broadcast_recipients
-            WHERE job_id=%s AND status='pending' ORDER BY user_id LIMIT 1 FOR UPDATE""", (job_id,))
+        c.execute("""
+            SELECT r.user_id, r.attempts,
+                   CASE WHEN r.user_id < 0 THEN NULL
+                        WHEN b.user_id IS NOT NULL THEN 'Diblokir admin'
+                        WHEN NOT u.broadcast_enabled THEN 'Berhenti menerima promosi'
+                        WHEN u.reachability='unreachable' THEN 'Chat pribadi tidak dapat dihubungi'
+                   END AS skip_reason
+              FROM broadcast_recipients r
+              LEFT JOIN user_registry u ON u.user_id=r.user_id
+              LEFT JOIN banned_users b ON b.user_id=r.user_id
+             WHERE r.job_id=%s AND r.status='pending' ORDER BY r.user_id LIMIT 1 FOR UPDATE OF r
+        """, (job_id,))
         row = c.fetchone()
         if not row:
             return None
         c.execute("""UPDATE broadcast_recipients SET status='sending', attempts=attempts+1,
             updated_at=NOW() WHERE job_id=%s AND user_id=%s""", (job_id, row['user_id']))
-        return {'user_id': row['user_id'], 'attempts': row['attempts'] + 1}
+        return {'user_id': row['user_id'], 'attempts': row['attempts'] + 1, 'skip_reason': row['skip_reason']}
 
 
-def _blast_result_sync(job_id, token, user_id, status, error=None, message_id=None, delay=0):
+def _blast_result_sync(job_id, token, user_id, status, error=None, message_id=None, delay=0, unreachable_at=None):
     with _blast_transaction() as c:
         c.execute('SELECT id FROM broadcast_jobs WHERE id=%s AND lease_token=%s FOR UPDATE', (job_id, token))
         if not c.fetchone():
@@ -8884,6 +8986,8 @@ def _blast_result_sync(job_id, token, user_id, status, error=None, message_id=No
         c.execute("""UPDATE broadcast_recipients SET status=%s,error=%s,message_id=%s,
             updated_at=NOW() WHERE job_id=%s AND user_id=%s AND status='sending'""",
                   (status, (error or '')[:500], message_id, job_id, user_id))
+        if c.rowcount and unreachable_at is not None and user_id > 0:
+            user_registry.permanent_failure(c, user_id, unreachable_at)
         if delay:
             c.execute("""UPDATE broadcast_jobs SET retry_until=GREATEST(COALESCE(retry_until,NOW()),
                 NOW()+(%s * INTERVAL '1 second')) WHERE id=%s""", (delay, job_id))
@@ -9039,6 +9143,16 @@ def _blast_send_options(bot):
     return options
 
 
+def _is_unreachable_private_chat(exc):
+    reason = str(exc).casefold().strip().rstrip('.')
+    for prefix in ('forbidden: ', 'bad request: '):
+        reason = reason.removeprefix(prefix)
+    return reason in {
+        'bot was blocked by the user', 'user is deactivated',
+        "bot can't initiate conversation with a user", 'chat not found', 'user not found',
+    }
+
+
 @emoji_surface('broadcast')
 async def _blast_worker_inner(bot, job_id, token, body, state, pacer, payload=None):
     while not state['stop']:
@@ -9049,7 +9163,11 @@ async def _blast_worker_inner(bot, job_id, token, body, state, pacer, payload=No
             await asyncio.sleep(.25)
             continue
         uid = row['user_id']
+        if row.get('skip_reason'):
+            await run_db_admin(_blast_result_sync, job_id, token, uid, 'skipped', row['skip_reason'])
+            continue
         status, error, message_id, delay = 'uncertain', None, None, 0
+        unreachable_at = None
         try:
             msg = await asyncio.wait_for(send_blast_payload(bot, uid, body, payload, **_blast_send_options(bot)),timeout=BLAST_SEND_TIMEOUT)
             status, message_id = 'sent', msg.message_id
@@ -9059,10 +9177,15 @@ async def _blast_worker_inner(bot, job_id, token, body, state, pacer, payload=No
             pacer.blocked_until = max(pacer.blocked_until,_time.monotonic()+delay)
             status = 'pending' if row['attempts']<3 else 'failed'
             error = 'Batas Telegram; retry terjadwal' if status=='pending' else 'Batas Telegram berulang (3 percobaan)'
-        except telegram.error.Forbidden:
-            status, error = 'skipped', 'Bot diblokir atau chat tidak dapat diakses'
-        except telegram.error.BadRequest as exc:
-            status, error = 'failed', str(exc)
+        except (telegram.error.Forbidden, telegram.error.BadRequest) as exc:
+            if uid > 0 and _is_unreachable_private_chat(exc):
+                status, error = 'skipped', 'Chat pribadi tidak dapat dihubungi'
+                unreachable_at = now_utc()
+                _registry_cache.pop(uid, None)
+            elif isinstance(exc, telegram.error.Forbidden):
+                status, error = 'skipped', 'Chat tidak dapat diakses'
+            else:
+                status, error = 'failed', str(exc)
         except (asyncio.TimeoutError, telegram.error.NetworkError) as exc:
             error = f'Hasil belum pasti: {type(exc).__name__}'
         except asyncio.CancelledError:
@@ -9071,7 +9194,11 @@ async def _blast_worker_inner(bot, job_id, token, body, state, pacer, payload=No
         except Exception as exc:
             error = f'Hasil belum pasti: {type(exc).__name__}'
         # A DB error here stops the job; never blindly resend an unrecorded success.
-        await run_db_admin(_blast_result_sync,job_id,token,uid,status,error,message_id,delay)
+        try:
+            await run_db_admin(_blast_result_sync,job_id,token,uid,status,error,message_id,delay,unreachable_at)
+        finally:
+            if unreachable_at is not None:
+                _registry_cache.pop(uid, None)
         if status == 'uncertain':
             state['network_errors'] = state.get('network_errors', 0) + 1
             if state['network_errors'] >= 5:
@@ -9211,9 +9338,44 @@ async def cmd_blast(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['blast_state']={'step':'typing'}
     await update.effective_message.reply_text(
         '📢 <b>BROADCAST PESAN</b>\n\nKirim teks, satu foto, atau satu video dengan caption opsional. Mendukung HTML atau format asli Telegram (termasuk emoji Premium).\nTombol URL dapat ditambahkan setelah preview.\n'
-        'Tujuan default: semua buyer unik yang pernah membuat order, kecuali yang diban admin. Tujuan dapat diubah di preview.\n\n'
+        'Tujuan default: seluruh pengguna bot yang memenuhi syarat. Tujuan dapat diubah di preview.\n\n'
         'Pesan akan ditampilkan untuk preview sebelum dikirim.',parse_mode='HTML',
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('❌ Batal',callback_data='blast_batal')]]))
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton('📊 Statistik Pengguna',callback_data='blast_registry_stats')],
+            [InlineKeyboardButton('❌ Batal',callback_data='blast_batal')],
+        ]))
+
+
+def _registry_stats_sync(mode=None):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        return user_registry.statistics(cursor) if mode is None else user_registry.audience_counts(cursor, mode)
+
+
+@admin_callback
+@emoji_surface('blast_admin')
+async def blast_registry_stats(update, context):
+    if not await _blast_admin_allowed(update, context):
+        return
+    query = update.callback_query
+    await _fast_callback_ack(query)
+    await _ensure_blast_schema()
+    stats = await run_db_admin(_registry_stats_sync)
+    rows = [
+        ('Total pengguna terdaftar', 'total'),
+        ('Buyer yang pernah membeli', 'paid'),
+        ('Pengguna yang pernah order', 'ordered'),
+        ('Pengguna yang belum pernah membeli', 'unpaid'),
+        ('Pengguna yang belum pernah order', 'no_order'),
+        ('Pengguna yang tidak dapat dihubungi', 'unreachable'),
+        ('Pengguna diban', 'banned'),
+        ('Pengguna yang berhenti menerima promosi', 'opted_out'),
+        ('Pengguna yang memenuhi syarat', 'eligible'),
+    ]
+    text = "📊 <b>STATISTIK PENGGUNA</b>\n\n" + "\n".join(
+        f"{label}: <b>{stats[key]:,}</b>" for label, key in rows
+    )
+    await query.message.reply_text(text, parse_mode='HTML',
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('⬅️ Panel Admin', callback_data='admpanel_back')]]))
 
 
 @admin_callback
@@ -9233,7 +9395,7 @@ async def _blast_preview(update,context,text,payload=None):
     payload = dict(payload or {'kind':'text'})
     payload.setdefault('buttons', [])
     payload.setdefault('columns', 1)
-    payload.setdefault('audience', 'buyers')
+    payload.setdefault('audience', 'all')
     limit = 4096 if payload.get('kind','text') == 'text' else 1024
     if len(text)>limit or (payload.get('kind','text') == 'text' and not text.strip()):
         await update.effective_message.reply_text(f'⚠️ Pesan kosong atau terlalu panjang. Maksimal {limit} karakter termasuk HTML.')
@@ -9256,12 +9418,26 @@ async def _blast_preview(update,context,text,payload=None):
     actual=custom_emoji_count(getattr(preview_message,'entities' if payload.get('kind','text')=='text' else 'caption_entities',None))
     emoji_note=('\n⚠️ Telegram tidak mempertahankan semua emoji Premium pada preview. Emoji yang ditolak dapat tampil sebagai emoji standar.' if expected and actual<expected else '')
     buyers, chats = blast_audience(payload)
-    destination_label = 'Seluruh Buyer' if buyers else ''
+    mode = blast_user_mode(payload)
+    audience_text = user_registry.AUDIENCE_LABELS[mode]
+    if buyers:
+        await _ensure_blast_schema()
+        counts = await run_db_admin(_registry_stats_sync, mode)
+    else:
+        counts = {'total': 0, 'eligible': 0}
+    if chats and buyers:
+        audience_text += ' + Channel / Grup'
+    excluded = counts['total'] - counts['eligible']
+    details = (
+        f"Tujuan: {audience_text}\n"
+        f"Pengguna memenuhi syarat: {counts['eligible']:,}\n"
+        f"Pengguna dikecualikan: {excluded:,}\n"
+        f"Tujuan channel / grup: {len(chats)}"
+    )
     if chats:
-        destination_label += (' + ' if buyers else '') + f'{len(chats)} Channel / Grup'
-        destination_label += '\n' + '\n'.join('• '+str(d['title'])[:60]+' ('+str(d['id'])+')' for d in payload['destinations'])
+        details += '\n' + '\n'.join('• '+str(d['title'])[:60]+' ('+str(d['id'])+')' for d in payload['destinations'])
     await update.effective_message.reply_text(
-        f'📋 Preview di atas. Tombol: {count}/10 • Layout: {cols} kolom.{emoji_note}\n\nTujuan: {destination_label}\nKirim ke tujuan di atas?',
+        f'📋 Preview di atas. Tombol: {count}/10 • Layout: {cols} kolom.{emoji_note}\n\n{details}\nKirim ke tujuan di atas?',
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton('🔗 Atur Tombol',callback_data=f'blast_buttons|{nonce}')],
             [InlineKeyboardButton('📍 Atur Tujuan',callback_data=f'blast_target|{nonce}')],
@@ -9288,11 +9464,9 @@ async def blast_target(update,context):
     await query.message.reply_text(
         '📍 TUJUAN BLAST\n\nPilih tujuan pengiriman. Pesan tidak akan dikirim sebelum konfirmasi akhir.',
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton('👥 Seluruh Buyer',callback_data=f'blast_audience|buyers|{nonce}')],
-            [InlineKeyboardButton('📣 Channel / Grup',callback_data=f'blast_audience|chats|{nonce}')],
-            [InlineKeyboardButton('🚀 Buyer + Channel / Grup',callback_data=f'blast_audience|both|{nonce}')],
-            [InlineKeyboardButton('⬅️ Kembali',callback_data=f'blast_audience|back|{nonce}')],
-        ]))
+            [InlineKeyboardButton(label,callback_data=f'blast_audience|{mode}|{nonce}')]
+            for mode, label in user_registry.AUDIENCE_LABELS.items()
+        ] + [[InlineKeyboardButton('⬅️ Kembali',callback_data=f'blast_audience|back|{nonce}')]]))
 
 
 @admin_callback
@@ -9311,8 +9485,8 @@ async def blast_audience_choice(update,context):
     if mode=='back':
         await _blast_preview(update,context,draft['text'],payload)
         return
-    if mode=='buyers':
-        payload.update(audience='buyers',destinations=[])
+    if mode not in ('chats', 'both'):
+        payload.update(audience=mode,destinations=[])
         await _blast_preview(update,context,draft['text'],payload)
         return
     draft.update(step='target_picker',target_mode=mode,picker_page=0,
@@ -10423,6 +10597,7 @@ def build_admin_panel_keyboard(user_id: int = None, *, private_chat=False, full_
             InlineKeyboardButton("📢 Broadcast",      callback_data="admpanel_blast"),
             InlineKeyboardButton("📊 Status Blast", callback_data="admpanel_blast_status"),
         ],
+        [InlineKeyboardButton("📊 Statistik Pengguna", callback_data="blast_registry_stats")],
         [
             InlineKeyboardButton("💾 Data & Backup",  callback_data="admpanel_data"),
             InlineKeyboardButton("🚫 Kelola User",    callback_data="admpanel_user"),
@@ -11930,6 +12105,8 @@ def main():
     app.add_handler(CommandHandler("riwayat", cmd_riwayat))
     app.add_handler(CommandHandler("resend", show_resend_menu))
     app.add_handler(CommandHandler("blast_status", cmd_blast_status))
+    app.add_handler(CommandHandler(["stop_broadcast", "resume_broadcast"], cmd_broadcast_preference))
+    app.add_handler(CallbackQueryHandler(blast_registry_stats, pattern=r"^blast_registry_stats$"))
     app.add_handler(CommandHandler("emojiid", cmd_emojiid))
     app.add_handler(CallbackQueryHandler(cmd_blast_status, pattern="^admpanel_blast_status$"))
 
@@ -12072,7 +12249,7 @@ def main():
     app.add_handler(CallbackQueryHandler(blast_buttons_back, pattern="^blast_buttons_back$"))
     app.add_handler(CallbackQueryHandler(blast_layout, pattern=r"^blast_layout\|[12]\|[a-f0-9]{32}$"))
     app.add_handler(CallbackQueryHandler(blast_target, pattern=r"^blast_target\|[a-f0-9]{32}$"))
-    app.add_handler(CallbackQueryHandler(blast_audience_choice, pattern=r"^blast_audience\|(buyers|chats|both|back)\|[a-f0-9]{32}$"))
+    app.add_handler(CallbackQueryHandler(blast_audience_choice, pattern=r"^blast_audience\|(all|paid|ordered|unpaid|buyers|chats|both|back)\|[a-f0-9]{32}$"))
     app.add_handler(CallbackQueryHandler(blast_picker, pattern=r"^bp\|[a-f0-9]{32}\|(?:toggle|all|reset|page|refresh|manual|return|done|back)\|-?\d*$"))
     app.add_handler(ChatMemberHandler(_blast_membership_changed, ChatMemberHandler.MY_CHAT_MEMBER))
 

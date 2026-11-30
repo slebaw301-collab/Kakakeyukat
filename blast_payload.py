@@ -195,10 +195,10 @@ def blast_audience(payload):
     """Old jobs default to buyer-only. Explicit modes must never silently fall back."""
     payload = payload or {}
     mode = payload.get("audience", "buyers")
-    if mode not in ("buyers", "chats", "both"):
+    if mode not in ("all", "paid", "ordered", "unpaid", "buyers", "chats", "both"):
         raise ValueError("Mode tujuan Blast tidak valid.")
     chats = []
-    if mode != "buyers":
+    if mode in ("chats", "both"):
         for dest in payload.get("destinations", []):
             uid = dest["id"]
             if type(uid) is not int or uid >= 0:
@@ -208,3 +208,8 @@ def blast_audience(payload):
         if not 1 <= len(chats) <= MAX_DESTINATIONS:
             raise ValueError("Pilih 1–10 tujuan grup/channel.")
     return mode != "chats", chats
+
+
+def blast_user_mode(payload):
+    mode = (payload or {}).get("audience", "buyers")
+    return "ordered" if mode in ("buyers", "both") else mode

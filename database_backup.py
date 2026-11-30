@@ -15,13 +15,17 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extensions import make_dsn
 
-VERSION = "4.0"
-TABLES = (
+import user_registry
+
+VERSION = "5.0"
+FULL_VERSIONS = ("4.0", VERSION)
+TABLES_V4 = (
     "products", "orders", "banned_users", "testimonials", "settings", "admins", "super_admins", "monitor_grant_revocations",
     "cooldowns", "claim_free_config", "claim_free_backup_requests",
     "claim_free_claims", "claim_free_invites", "broadcast_jobs",
     "broadcast_destinations", "broadcast_recipients", "backup_history",
 )
+TABLES = TABLES_V4 + ("user_registry",)
 SERIALS = {"orders": "id", "testimonials": "id", "broadcast_jobs": "id", "backup_history": "id"}
 CSV_TABLES = ("orders", "products", "banned_users", "testimonials", "admins")
 DATA_LIMIT = 128 * 1024 * 1024
@@ -140,7 +144,7 @@ def read_archive(source):
             raise ValueError("Ukuran data backup melebihi batas")
         manifest = json.loads(archive.read("manifest.json"))
         if (not isinstance(manifest, dict) or manifest.get("format") != "hyper-store-database"
-                or manifest.get("version") != VERSION):
+                or manifest.get("version") not in FULL_VERSIONS):
             raise ValueError("Versi backup tidak kompatibel")
         if not isinstance(manifest.get("sha256"), dict) or set(manifest["sha256"]) != data_files:
             raise ValueError("Checksum file tidak lengkap")
@@ -152,13 +156,15 @@ def read_archive(source):
             if name == "backup.json":
                 backup_json = content
     payload = json.loads(backup_json)
-    if (not isinstance(payload, dict) or payload.get("version") != VERSION
-            or not isinstance(payload.get("schema"), dict) or set(payload["schema"]) != set(TABLES)
+    version = manifest["version"]
+    tables = TABLES if version == VERSION else TABLES_V4
+    if (not isinstance(payload, dict) or payload.get("version") != version
+            or not isinstance(payload.get("schema"), dict) or set(payload["schema"]) != set(tables)
             or not isinstance(payload.get("sequences"), dict) or set(payload["sequences"]) != set(SERIALS)
-            or not isinstance(manifest.get("counts"), dict) or set(manifest["counts"]) != set(TABLES)):
+            or not isinstance(manifest.get("counts"), dict) or set(manifest["counts"]) != set(tables)):
         raise ValueError("Skema backup tidak lengkap")
     datetime.fromisoformat(payload["export_time"])
-    for table in TABLES:
+    for table in tables:
         columns = payload["schema"][table]
         if not columns or any(
             not isinstance(column, list) or len(column) != 2 or not all(isinstance(part, str) for part in column)
@@ -177,13 +183,17 @@ def restore(conn, payload):
     """Replace only a newly bootstrapped, isolated database in one transaction."""
     if not conn.info.dbname.startswith("hyper_store_restore_"):
         raise ValueError("Nama database tujuan pengujian tidak valid")
+    version = payload["version"]
+    if version not in FULL_VERSIONS:
+        raise ValueError("Versi backup tidak kompatibel")
+    tables = TABLES if version == VERSION else TABLES_V4
     with conn, conn.cursor() as cursor:
         cursor.execute(sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(
             sql.SQL(", ").join(map(sql.Identifier, TABLES))
         ))
         for table in TABLES:
             # Column order may differ between upgraded and freshly initialized servers.
-            if sorted(_columns(cursor, table)) != sorted(payload["schema"][table]):
+            if table in tables and sorted(_columns(cursor, table)) != sorted(payload["schema"][table]):
                 raise ValueError(f"Skema tujuan tidak kompatibel untuk {table}")
             if table not in ("settings", "claim_free_config"):
                 cursor.execute(sql.SQL("SELECT EXISTS (SELECT 1 FROM {})").format(sql.Identifier(table)))
@@ -192,7 +202,7 @@ def restore(conn, payload):
 
         cursor.execute("DELETE FROM settings")
         cursor.execute("DELETE FROM claim_free_config")
-        for table in TABLES:
+        for table in tables:
             columns = sql.SQL(", ").join(sql.Identifier(name) for name, _ in payload["schema"][table])
             table_id = sql.Identifier(table)
             statement = sql.SQL("INSERT INTO {table} ({cols}) SELECT {cols} FROM "
@@ -211,6 +221,11 @@ def restore(conn, payload):
                     or any(next_id <= row[column] for row in payload[table])):
                 raise ValueError(f"Sequence backup tidak valid untuk {table}")
             cursor.execute(sql.SQL("ALTER SEQUENCE {} RESTART WITH %s").format(sequence), (next_id,))
+
+        if version == "4.0":
+            user_registry.backfill(cursor)
+            cursor.execute("INSERT INTO settings(key,value) VALUES (%s,'1') ON CONFLICT DO NOTHING",
+                           (user_registry.MIGRATION_KEY,))
 
 
 def main():
@@ -249,7 +264,7 @@ def main():
                     restore(target, payload)
             finally:
                 bot._pool.closeall()
-        print(f"{'Restore selesai' if args.database else 'Backup valid'} ({len(TABLES)} tabel).")
+        print(f"{'Restore selesai' if args.database else 'Backup valid'} ({len(payload['schema'])} tabel).")
     except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile, psycopg2.Error) as error:
         print(f"Validasi atau restore gagal ({type(error).__name__}).", file=sys.stderr)
         return 1

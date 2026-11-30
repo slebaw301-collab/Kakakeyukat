@@ -1,14 +1,19 @@
 # Pemulihan database Hyper Store
 
-Backup ZIP versi 4.0 berisi satu snapshot PostgreSQL yang konsisten untuk semua tabel
+Backup ZIP versi 5.0 berisi satu snapshot PostgreSQL yang konsisten untuk semua tabel
 operasional bot. Lihat `manifest.json` untuk jumlah baris dan checksum SHA-256.
 `backup.json` adalah sumber restore. CSV tetap tersedia untuk pemeriksaan manual.
+Registry pengguna, status keterjangkauan, dan preferensi promosi ikut dalam JSON.
+Restore juga menerima ZIP v4 yang valid. Registry dibentuk dari tabel historis yang
+dipulihkan saat restore v4. ZIP v3 legacy tetap memakai jalur merge JSON Owner/
+Super Admin dengan `backup.json` dari ZIP tersebut, termasuk pengisian registry
+untuk order tambahan. Gunakan database lokal terisolasi saat menguji pemulihan.
 Checksum mendeteksi kerusakan file. Gunakan ZIP yang berasal dari akun admin resmi.
 Simpan ZIP secara privat karena berisi data pembeli dan undangan Telegram.
 
 ## Validasi dan simulasi restore
 
-1. Gunakan salinan offline dari backup dan checkout commit bot yang membuatnya.
+1. Gunakan salinan offline dari backup dan checkout yang mendukung versi ZIP tersebut.
 2. Pasang dependensi dari `requirements.txt`. Validasi file dengan
    `python database_backup.py backup.zip`.
 3. Buat database PostgreSQL kosong pada server pengujian lokal melalui Unix socket.
@@ -27,7 +32,7 @@ Simpan ZIP secara privat karena berisi data pembeli dan undangan Telegram.
 Backup versi 3 dan export JSON lama tetap dapat dibaca lewat mekanisme import JSON
 existing sebagai pemulihan parsial. Extract `backup.json` dari ZIP lama sebelum
 import. Format lama tidak menyimpan seluruh tabel dan metadata yang diperlukan
-untuk restore lengkap. Jangan gunakan import JSON untuk ZIP versi 4.0.
+untuk restore lengkap. Jangan gunakan import JSON untuk ZIP lengkap versi 4.0 atau 5.0.
 
 ## Pemulihan operasional
 

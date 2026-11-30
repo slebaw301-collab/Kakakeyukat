@@ -75,6 +75,164 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         """)
         return "HFB-20-20261130050000-TEST"
 
+    async def test_maintenance_settings_cache_roles_preview_and_restart(self):
+        panel = store._MAINTENANCE_PANEL
+        context = NS(user_data={}, bot_data={})
+
+        def update_for(user, action=None, message=None):
+            query = (NS(from_user=NS(id=user), data=f'{panel}|{action}', answer=AsyncMock(),
+                        edit_message_text=AsyncMock()) if action is not None else None)
+            return NS(effective_user=NS(id=user), effective_chat=NS(id=user, type='private'),
+                      callback_query=query, message=message)
+
+        with patch.multiple(store, _settings_cache={}, _settings_cache_versions={}, _settings_cache_locks={}):
+            owner = store.ADMIN_ID
+            await store.add_admin(83, "Admin Uji", owner)
+            grant = await store._change_super_admin(owner, 84)
+            self.assertTrue(grant)
+            store._invalidate_admin_ids_cache()
+            await store.set_setting("maintenance", "0")
+            await store.set_setting("fixture_maintenance_unrelated", "keep")
+            await store.admpanel_setting_maintenance(update_for(owner, 'on'), context)
+            for authorized in (owner, 83, 84):
+                self.assertFalse(await store._intercept_maintenance(update_for(authorized, 'buyer')))
+            denied = update_for(85, 'off')
+            await store.admpanel_setting_maintenance(denied, context)
+            denied.callback_query.edit_message_text.assert_not_awaited()
+            self.assertTrue(await store.is_maintenance())
+
+            await store.admpanel_setting_maintenance(update_for(owner, 'toast'), context)
+            message = NS(reply_text=AsyncMock())
+            editor = update_for(owner, message=message)
+            self.assertTrue(await store._maintenance_text_input(editor, context, 'x' * 201))
+            self.assertEqual(await store.get_setting("maintenance_toast", store._MAINTENANCE_TOAST),
+                             store._MAINTENANCE_TOAST)
+            self.assertTrue(await store._maintenance_text_input(editor, context, 'Toko jeda dulu'))
+            await store.admpanel_setting_maintenance(update_for(owner, 'message'), context)
+            self.assertTrue(await store._maintenance_text_input(editor, context, 'Pesan <b>literal</b>'))
+            preview = update_for(owner, 'preview')
+            await store.admpanel_setting_maintenance(preview, context)
+            preview.callback_query.edit_message_text.assert_awaited_once()
+            self.assertEqual(preview.callback_query.edit_message_text.call_args.args[0], 'Pesan <b>literal</b>')
+            self.assertIsNone(preview.callback_query.edit_message_text.call_args.kwargs['parse_mode'])
+            store._settings_cache.clear()
+            toast = update_for(owner, 'preview_toast')
+            await store.admpanel_setting_maintenance(toast, context)
+            toast.callback_query.answer.assert_awaited_once_with(text='Toko jeda dulu', show_alert=False, cache_time=0)
+
+            await store.remove_admin(83)
+            await store._change_super_admin(owner, 84, remove=True)
+            store._invalidate_admin_ids_cache()
+            for revoked in (83, 84):
+                self.assertTrue(await store._intercept_maintenance(update_for(revoked, 'buyer')))
+            await store.admpanel_setting_maintenance(update_for(owner, 'reset'), context)
+            self.assertEqual(await store.get_setting('maintenance_toast'), 'Toko jeda dulu')
+            await store.admpanel_setting_maintenance(update_for(owner, 'reset_confirm'), context)
+            self.assertTrue(await store.is_maintenance())
+            self.assertIsNone(await store.get_setting('maintenance_toast'))
+            self.assertIsNone(await store.get_setting('maintenance_message'))
+            self.assertEqual(await store.get_setting('fixture_maintenance_unrelated'), 'keep')
+            await store.admpanel_setting_maintenance(update_for(owner, 'off'), context)
+            self.assertFalse(await store._intercept_maintenance(update_for(85, 'buyer')))
+
+    async def test_unresolved_invoice_reservation_concurrency_restart_and_zip(self):
+        self.seed()
+        attempts = [store.run_db(store._reserve_invoice_sync, 72, "Buyer Uji", "test",
+                                 f'fixture-order-{n}', 5000, 0, 'gopay') for n in range(8)]
+        reserved = await asyncio.gather(*attempts)
+        self.assertEqual(reserved.count(None), 1)
+        order_id = next(row['order_id'] for row in reserved if row)
+        self.assertTrue(all(row is None or row['order_id'] == order_id for row in reserved))
+        self.assertNotEqual(await store.run_db(store._reserve_invoice_sync, 20, "Existing", "test",
+                                               "fixture-block", 5000, 0, 'gopay'), None)
+        self.migrate()
+        row = await store.get_order_by_id(order_id)
+        self.assertEqual((row['status'], row['provider_transaction_id']), ('invoice_unresolved', None))
+        with patch.object(store, '_start_payment_task') as start:
+            await store._restore_waiting_payments(None)
+            self.assertNotIn(order_id, [entry.kwargs["order_id"] for entry in start.call_args_list])
+        backup, _ = database_backup.build_archive(store._read_backup_snapshot_sync())
+        tables = database_backup.read_archive(io.BytesIO(backup.getvalue()))
+        self.assertTrue(any(row['order_id'] == order_id and row['status'] == 'invoice_unresolved'
+                            for row in tables['orders']))
+        self.assertEqual((await store.get_start_snapshot(72))['unresolved_order_id'], order_id)
+        self.assertIsNone(await store.get_active_order(72))  # no active QR was issued
+        other = await store.run_db(store._reserve_invoice_sync, 78, "Other buyer", "test",
+                                   "fallback", 5000, 0, 'shopeepay')
+        self.assertIsNone(other)
+        self.assertTrue(await store.run_db(store._switch_invoice_provider_sync, order_id, 'gopay', 'shopeepay'))
+        invoice = dict(amount=5000, fee=100, provider_transaction_id='known-shopee', provider_status='pending')
+        applied = await store.run_db(store._finish_invoice_creation_sync, order_id, 'shopeepay', invoice, store.now_wib())
+        self.assertEqual((applied['status'], applied['harga_dibayar']), ('waiting', 5100))
+        self.assertFalse(await store.run_db(store._switch_invoice_provider_sync, order_id, 'shopeepay', 'gopay'))
+
+    async def test_maintenance_transition_does_not_interrupt_submitted_invoice(self):
+        self.seed()
+        packet = await store.get_product("test")
+        user = 77
+        message = NS(message_id=1, edit_text=AsyncMock())
+        bot = NS(send_message=AsyncMock(return_value=message), send_photo=AsyncMock(return_value=message),
+                 delete_message=AsyncMock())
+        update = NS(effective_chat=NS(id=user, type='private'))
+        context = NS(bot=bot, user_data={}, bot_data={})
+        invoice = dict(amount=5000, fee=0, provider_transaction_id='during-maint',
+                       provider_status='pending', qr_string='offline-qr')
+        dispatched = asyncio.Event()
+        provider_complete = asyncio.Event()
+
+        async def gateway(amount, prepare):
+            self.assertIsNone(await prepare('gopay'))
+            dispatched.set()
+            await provider_complete.wait()
+            return invoice, 'ok'
+
+        def stop_background(job, **kwargs):
+            job.close()
+
+        with patch.multiple(store, _settings_cache={}, _settings_cache_versions={}, _settings_cache_locks={},
+                            create_transaction_qris=AsyncMock(side_effect=gateway),
+                            _start_payment_task=lambda *args, **kwargs: None, spawn_background=stop_background):
+            await store.set_setting('maintenance', '0')
+            pending = asyncio.create_task(store._buat_order_baru(update, context, None, user, 'Uji', packet))
+            await asyncio.wait_for(dispatched.wait(), timeout=2)
+            await store.set_setting('maintenance', '1')
+            provider_complete.set()
+            await pending
+            bot.send_photo.assert_awaited_once()
+            row = await store.get_order_by_provider_transaction_id('during-maint')
+            self.assertEqual(row['status'], 'waiting')
+            self.assertTrue(await store._apply_payment_evidence(row, 5000, 'paid', bot=None))
+            self.assertFalse(await store._apply_payment_evidence(row, 5000, 'paid', bot=None))
+            self.assertEqual((await store.get_order_by_id(row['order_id']))['status'], 'completed')
+            self.assertTrue(any(order['order_id'] == row['order_id'] for order in await store._delivery_recovery_batch(0)))
+
+    async def test_buyer_pre_gateway_maintenance_gate_and_admin_bypass(self):
+        self.seed()
+        packet = await store.get_product('test')
+        message = NS(message_id=1, edit_text=AsyncMock())
+        bot = NS(send_message=AsyncMock(return_value=message), send_photo=AsyncMock(return_value=message))
+        submitted = []
+
+        async def gateway(amount, prepare):
+            stop = await prepare('gopay')
+            if stop:
+                return None, stop
+            submitted.append(amount)
+            return None, 'unavailable'
+
+        with patch.multiple(store, _settings_cache={}, _settings_cache_versions={}, _settings_cache_locks={},
+                            create_transaction_qris=AsyncMock(side_effect=gateway)):
+            await store.set_setting('maintenance','1')
+            for user in (store.ADMIN_ID + 222, store.ADMIN_ID):
+                update = NS(effective_chat=NS(id=user, type='private'))
+                context = NS(bot=bot, user_data={}, bot_data={})
+                await store._buat_order_baru(update, context, None, user, 'Fixture', packet)
+            self.assertEqual(submitted, [5000])
+            self.assertEqual(message.edit_text.await_args_list[0].args[0], store._MAINTENANCE_MESSAGE)
+            rows = self.execute("SELECT status FROM orders WHERE user_id IN (%s,%s)",
+                                (store.ADMIN_ID + 222, store.ADMIN_ID))
+            self.assertEqual([row['status'] for row in rows], ['invoice_failed', 'invoice_failed'])
+
     async def test_archive_round_trip_restores_rows_relationships_and_sequence(self):
         order_id = self.seed()
         self.execute("SELECT setval('orders_id_seq', 57)")

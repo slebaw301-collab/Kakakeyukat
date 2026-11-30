@@ -68,7 +68,7 @@ yang melakukan delivery selama rekonsiliasi jika ada indikasi duplikasi.
 ## Rollback antarmuka dan service Account Monitor
 
 Matikan ACCOUNT_MONITOR_MINI_APP pada Hyper Store terlebih dahulu. Panel chat dan
-notifikasi kembali ke jalur sebelumnya, sementara 15 revisi Hyper Store tetap aktif.
+notifikasi kembali ke jalur sebelumnya, sementara 17 revisi Hyper Store tetap aktif.
 Jika kegagalan ada di backend Account Monitor, kembali ke commit review 15 revisi
 yang mendukung Super Admin atau ke deployment sehat yang tercatat. Pertahankan
 database, session, dan kunci. Deployment lama sebelum review 15 revisi tetap bisa
@@ -111,3 +111,73 @@ melayani akses Owner, tetapi belum mendukung enrollment Super Admin.
    sequence, lalu rekonsiliasi settlement dan delivery yang terjadi sesudah backup.
    Cutover database, perubahan DSN, atau restore production memerlukan persetujuan
    tersendiri. Ikuti DATABASE_RECOVERY.md.
+
+## Maintenance dan failover pembayaran
+
+- Pertahankan nilai `maintenance` existing. Dua kunci teks bersifat opsional dan
+  memakai default jika belum disetel. Pada satu poller, perubahan berlaku setelah
+  penyimpanan. Saat aktif, uji /start dan deep link dari buyer biasa, satu tombol
+  katalog lama, satu tombol Lanjut Bayar lama, serta Resend. Tombol callback memberi
+  toast. Tombol URL, tautan invoice yang sudah terbit, dan QR yang sudah diterima
+  tetap bisa dipakai. Uji Owner, Super Admin, admin biasa, dan user yang baru dicabut
+  grant-nya. Uji edit, preview pesan, preview toast, cancel, dan reset.
+- Setting opsional existing `SHOPEEPAY_FALLBACK_ENABLED`,
+  `AUTOGOPAY_CIRCUIT_FAILURES`, `AUTOGOPAY_CIRCUIT_COOLDOWN_SECONDS` dan
+  `AUTOGOPAY_MAX_CONCURRENT_REQUESTS` memakai nilai existing. Verifikasi akses
+  merchant ShopeePay saat smoke test diizinkan. Circuit pembuatan terpisah dari
+  pengecekan invoice lama. Setelah cooldown, maksimal satu order nyata menjadi
+  percobaan pemulihan per gateway, dan dua keberhasilan mengembalikan prioritas
+  GoPay. Restart me-reset circuit in-memory. Hindari sengaja memicu gangguan
+  provider di production.
+- Reservasi invoice dan bukti settlement memakai tabel `orders` existing.
+  Status `invoice_unresolved` sudah durable sebelum request ke provider.
+  Sebelum cutover dan rollback, inventaris baris itu bersama waiting/pending,
+  settlement dan delivery. Monitor p50/p95/p99, timeout pembuatan per gateway,
+  jumlah order dialihkan, jumlah order unresolved, HTTP webhook 4xx/5xx, CPU,
+  memori, koneksi DB dan notifikasi gangguan tiap 15–30 menit selama rollout.
+- Bila /cari menampilkan pembuatan invoice belum terkonfirmasi, catat Order ID
+  dan cek dashboard merchant atau support AutoGoPay. Generate GoPay/ShopeePay
+  hanya menerima nominal. ID provider diperlukan untuk lookup. Waktu, nominal,
+  atau kemiripan nama tidak cukup untuk mengaitkan pembayaran ke buyer.
+  Pertahankan hold sampai nasib transaksi dibuktikan. Bila referensi terverifikasi,
+  rekonsiliasi lewat operator yang berwenang dengan audit trail, sesuai langkah
+  di bawah.
+
+### Penanganan terotorisasi atas invoice unresolved
+
+1. Operator simpan snapshot, Order ID, status awal, bukti provider serta keputusan
+   peninjauan. Tahan pembuatan invoice untuk buyer terkait sampai rekonsiliasi.
+2. Jika bukti memastikan request ditolak, atau invoice sudah kedaluwarsa/batal
+   tanpa settlement, ubah hanya row terverifikasi dari `invoice_unresolved` ke
+   `invoice_failed` dengan kondisi `order_id` yang tepat, provider yang sama,
+   `provider_transaction_id IS NULL` dan `payment_verified_at IS NULL`. Periksa
+   hasil perubahan tepat satu baris. Sesudahnya buyer dapat mencoba sekali lagi.
+3. Jika bukti otoritatif dapat mengaitkan ID provider dan nominal ke order tersebut,
+   operator dapat mengikat ID secara transaksional pada row yang sama, dengan kondisi
+   awal di atas, serta menyimpan nominal terverifikasi dan masa berlaku provider.
+   Gunakan status `waiting` dan pertahankan `payment_verified_at` kosong untuk
+   diproses oleh verifikasi provider existing. Verifikasi bahwa ID belum dipakai
+   order lain, lalu mulai polling order melalui /start dengan maintenance OFF,
+   atau gunakan pemeriksaan admin existing yang memverifikasi provider. Konfirmasi
+   hasil untuk order itu dan pastikan hanya satu delivery. Jangan ubah status
+   langsung menjadi completed atau kirim link secara manual tanpa verifikasi.
+4. Jika informasi masih ambigu, lanjutkan peninjauan dengan provider. Pembelian
+   dari buyer lain tetap dapat diterima pada gateway yang tersedia.
+
+### Rollback perubahan invoice dan maintenance
+
+- Menonaktifkan Mini App hanya mengembalikan panel chat Account Monitor. Rollback
+  ini mencakup antarmuka saja. Toggle maintenance mengubah akses buyer tanpa
+  mengubah worker pembayaran, delivery atau versi kode.
+- Untuk rollback Hyper Store, utamakan patch yang mempertahankan pemeriksaan
+  status `invoice_unresolved` serta delivery idempotent. Jika harus menjalankan
+  versi sebelum revisi 17, drain poller, snapshot pascainsiden, dan rekonsiliasi
+  semua hold sebelum traffic buyer aktif lagi. Versi lama tidak memeriksa hold
+  ini. Pertahankan status waiting/pending untuk ID provider yang sudah dikenal
+  agar webhook/poller dapat memverifikasi. Jangan aktifkan buyer traffic pada
+  versi lama selama masih ada hold yang belum ditangani.
+- Jangan restore snapshot lama di atas database berjalan. Skema untuk revisi 16–17
+  tidak memerlukan DDL. Pertahankan kunci setting, order baru, bukti pembayaran,
+  sequence, session, dan delivery marker saat rollback kode. Jika rollback juga
+  melewati revisi 1–15, ikuti pemetaan delivery dan rekonsiliasi sesudah snapshot
+  seperti langkah di atas.

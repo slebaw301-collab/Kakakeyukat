@@ -562,9 +562,15 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
         def skip_background(coroutine, **kwargs):
             coroutine.close()
 
-        with patch.object(store, '_reject_new_invoice_during_maintenance', AsyncMock(return_value=False)), \
-             patch.object(store, 'create_transaction_qris', AsyncMock(return_value=trans_data)) as create, \
-             patch.object(store, 'save_order', AsyncMock()) as save, \
+        async def create_invoice(amount, prepare):
+            self.assertEqual(amount, 5000)
+            self.assertIsNone(await prepare('gopay'))
+            return trans_data, 'ok'
+
+        save = AsyncMock(side_effect=[None, True])
+        with patch.object(store, 'is_maintenance', AsyncMock(return_value=False)), \
+             patch.object(store, 'create_transaction_qris', AsyncMock(side_effect=create_invoice)) as create, \
+             patch.object(store, 'run_db', save), \
              patch.object(store, 'run_cpu', AsyncMock(side_effect=qr_image)), \
              patch.object(store, 'set_buyer_msg_id', AsyncMock()) as track, \
              patch.object(store, 'spawn_background', side_effect=skip_background), \
@@ -572,10 +578,11 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
             await store._buat_order_baru(update, context, None, 100, 'Test Buyer', paket)
 
         create.assert_awaited_once()
-        save.assert_awaited_once()
+        self.assertEqual([call.args[0] for call in save.await_args_list],
+                         [store._reserve_invoice_sync, store._finish_invoice_creation_sync])
         track.assert_awaited_once()
         monitor.assert_called_once()
-        self.assertEqual(save.call_args.kwargs['harga_dibayar'], 5250)
+        self.assertEqual(monitor.call_args.args[5], 5250)
         self.assertEqual([c[0] for c in self.request.calls], ['sendMessage', 'sendPhoto', 'sendPhoto'])
         _, fallback, files = self.request.calls[-1]
         self.assertIn('📱 <b>Scan QRIS di atas untuk membayar</b>', fallback['caption'])

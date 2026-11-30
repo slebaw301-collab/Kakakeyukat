@@ -43,6 +43,7 @@ from contextlib import contextmanager, AsyncExitStack
 import telegram.error
 import database_backup
 import order_delivery
+from gateway_health import GatewayCircuit
 from monitor_mini_auth import AUTH_PATH, create_authorizer
 from premium_emoji import (
     PremiumEmoji, PremiumEmojiBot, SETTING as PREMIUM_EMOJI_SETTING, input_custom_emoji, preview_emoji,
@@ -59,7 +60,7 @@ from telegram import (
 )
 from telegram.constants import InlineKeyboardMarkupLimit
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
+    Application, ApplicationHandlerStop, CommandHandler, CallbackQueryHandler,
     MessageHandler, ChatJoinRequestHandler, ChatMemberHandler, filters, ContextTypes
 )
 
@@ -318,9 +319,7 @@ _PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 AUTOGOPAY_API_KEY = (os.environ.get("AUTOGOPAY_API_KEY") or "").strip()
 AUTOGOPAY_BASE_URL = (os.environ.get("AUTOGOPAY_BASE_URL") or "https://v1-gateway.autogopay.site").rstrip("/")
 AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS = 15 * 60
-# GoPay tetap provider utama. ShopeePay hanya dipakai bila GoPay mengembalikan
-# penolakan JSON eksplisit, bukan 5xx/timeout/JSON rusak yang masih
-# mungkin berarti transaksi GoPay sebenarnya sudah tercipta.
+# GoPay tetap utama. Fallback hanya untuk order yang aman dialihkan.
 SHOPEEPAY_FALLBACK_ENABLED = (
     os.environ.get("SHOPEEPAY_FALLBACK_ENABLED", "1").strip() == "1"
 )
@@ -1163,20 +1162,25 @@ if BaseUpdateProcessor is not None:
             user = getattr(update, "effective_user", None)
             key = (("chat", chat.id) if chat is not None else ("user", user.id) if user is not None
                    else ("update", getattr(update, "update_id", id(update))))
-            entry = await self._get_entry(key)
-            nav_key = _navigation_key(update)
-            query = getattr(update, 'callback_query', None)
-            if query is not None and nav_key is None and not str(query.data or '').startswith('confirm_buy_'):
-                _forget_menu_render(query)
+            entry = None
+            nav_key = None
             token = object()
-            if nav_key is not None:
-                entry.navigation[nav_key] = token
             started = _time.monotonic()
             executed = False
             navigation_context = None
             trace_token = _callback_trace_state.set(trace)
             try:
+                if await _intercept_maintenance(update):
+                    if trace is not None:
+                        trace['outcome'] = 'maintenance'
+                    return
+                entry = await self._get_entry(key)
+                nav_key = _navigation_key(update)
                 query = getattr(update, 'callback_query', None)
+                if nav_key is not None:
+                    entry.navigation[nav_key] = token
+                elif query is not None and not str(query.data or '').startswith('confirm_buy_'):
+                    _forget_menu_render(query)
                 if nav_key is not None and query is not None:
                     _schedule_navigation_ack(query)
                 async with entry.lock:
@@ -1206,7 +1210,7 @@ if BaseUpdateProcessor is not None:
             finally:
                 if trace is not None:
                     trace['done_ns'] = _time.perf_counter_ns()
-                    trace['coalesced'] = not executed
+                    trace['coalesced'] = not executed and entry is not None
                 _callback_trace_state.reset(trace_token)
                 _callback_trace_emit(trace)
                 if navigation_context is not None:
@@ -1216,8 +1220,9 @@ if BaseUpdateProcessor is not None:
                 if nav_key is not None and entry.navigation.get(nav_key) is token:
                     entry.navigation.pop(nav_key, None)
                 elapsed = _time.monotonic() - started
-                _record_latency("telegram-update" if executed else "navigation-coalesced", elapsed)
-                await self._release_entry(key, entry)
+                if entry is not None:
+                    _record_latency("telegram-update" if executed else "navigation-coalesced", elapsed)
+                    await self._release_entry(key, entry)
                 if elapsed >= SLOW_UPDATE_THRESHOLD_SECONDS:
                     logger.warning(f"[SLOW UPDATE] key={key} update_id={getattr(update, 'update_id', '-')} durasi={elapsed:.2f}s")
 else:
@@ -1404,180 +1409,176 @@ def _normalize_shopeepay_transaction(data: dict, fallback_amount: int = 0) -> di
     }
 
 
-_autogopay_circuit_failures = 0
-_autogopay_circuit_open_until = 0.0
-_autogopay_circuit_last_log = 0.0
+def _new_gateway_circuits(*, recovery_successes=2):
+    return {
+        provider: GatewayCircuit(AUTOGOPAY_CIRCUIT_FAILURES, AUTOGOPAY_CIRCUIT_COOLDOWN_SECONDS,
+                                 recovery_successes)
+        for provider in ('gopay', 'shopeepay')
+    }
+
+
+_gateway_create_circuits = _new_gateway_circuits()
+_gateway_status_circuits = _new_gateway_circuits(recovery_successes=1)
 _gateway_observations = {}
+_gateway_notices = {}
+_GATEWAY_LABELS = {'gopay': 'GoPay', 'shopeepay': 'ShopeePay'}
+_GATEWAY_CREATE_PATHS = {'gopay': '/qris/generate', 'shopeepay': '/shopeepay/qris/create'}
+
 
 def _autogopay_circuit_is_open() -> bool:
-    global _autogopay_circuit_last_log
-    now_mono = _time.monotonic()
-    if now_mono >= _autogopay_circuit_open_until:
-        return False
-    if now_mono - _autogopay_circuit_last_log >= 5.0:
-        _autogopay_circuit_last_log = now_mono
-        logger.warning(
-            f"[AUTOGOPAY] Circuit breaker aktif; skip request selama "
-            f"{max(0.0, _autogopay_circuit_open_until - now_mono):.1f}s"
-        )
-    return True
+    return _gateway_create_circuits['gopay'].degraded
+
 
 def _record_gateway_observation(source, healthy):
     _gateway_observations[source] = (healthy, now_wib())
 
 
-def _autogopay_record_success():
-    _record_gateway_observation('GoPay', True)
-    global _autogopay_circuit_failures, _autogopay_circuit_open_until
-    _autogopay_circuit_failures = 0
-    _autogopay_circuit_open_until = 0.0
-
-def _autogopay_record_failure():
-    _record_gateway_observation('GoPay', False)
-    global _autogopay_circuit_failures, _autogopay_circuit_open_until
-    _autogopay_circuit_failures += 1
-    if _autogopay_circuit_failures >= AUTOGOPAY_CIRCUIT_FAILURES:
-        _autogopay_circuit_open_until = _time.monotonic() + AUTOGOPAY_CIRCUIT_COOLDOWN_SECONDS
-        _autogopay_circuit_failures = 0
-        logger.warning(
-            f"[AUTOGOPAY] Circuit breaker dibuka {AUTOGOPAY_CIRCUIT_COOLDOWN_SECONDS:.0f}s "
-            f"setelah kegagalan berulang."
-        )
+def _gateway_notice(key, text):
+    now = _time.monotonic()
+    if now - _gateway_notices.get(key, float('-inf')) < 300:
+        return
+    _gateway_notices[key] = now
+    logger.info("[PAYMENT] %s", text)
+    if _current_bot is not None:
+        spawn_background(kirim_notif(_current_bot, f"💳 <b>Payment Gateway</b>\n{text}"),
+                         name=f'gateway-notice-{key}')
 
 
-async def _autogopay_create_transaction_detailed(amount: int):
-    """Return (QR, failure); timeout/5xx/malformed JSON may have created a QR."""
+def _finish_gateway_create(provider, circuit, lease, healthy):
+    degraded = circuit.degraded
+    if healthy is not None and lease == circuit.generation:
+        _record_gateway_observation(_GATEWAY_LABELS[provider], healthy)
+    circuit.finish(lease, healthy, _time.monotonic())
+    label = _GATEWAY_LABELS[provider]
+    if circuit.degraded and not degraded:
+        _gateway_notice(f'{provider}-degraded', f"{label} mengalami gangguan pada pembuatan QRIS.")
+        if all(item.degraded for item in _gateway_create_circuits.values()):
+            _gateway_notice('both-unavailable', "Seluruh gateway pembayaran tidak tersedia.")
+    if degraded and not circuit.degraded:
+        text = f"{label} kembali normal."
+        if provider == 'gopay':
+            text += " Prioritas pembayaran kembali ke GoPay."
+        _gateway_notice(f'{provider}-recovered', text)
+
+
+async def _create_gateway_qr(provider, amount, prepare):
     if not AUTOGOPAY_API_KEY:
-        logger.error("[AUTOGOPAY] AUTOGOPAY_API_KEY tidak tersedia.")
-        return None, "definitive"
-    if _autogopay_circuit_is_open():
-        return None, "circuit"
+        return None, 'definitive'
+    circuit = _gateway_create_circuits[provider]
     started = _time.monotonic()
+    if circuit.blocked(started):
+        return None, 'circuit'
+    healthy = None
+    lease = None
     try:
         semaphore = await _get_autogopay_semaphore()
         async with semaphore:
+            # Recheck at admission so queued requests cannot use a stale circuit decision.
+            lease = circuit.begin(_time.monotonic())
+            if lease is None:
+                return None, 'circuit'
             session = await get_http_session()
-            async with session.post(
-                f"{AUTOGOPAY_BASE_URL}/qris/generate",
-                json={"amount": int(amount)},
-                headers=_autogopay_headers(),
-                timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            ) as response:
-                result = await _read_json_response(response)
-                if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    _autogopay_record_failure()
-                    logger.error("[AUTOGOPAY] Gagal generate QRIS HTTP %s", response.status)
-                    failure_data = _extract_autogopay_data(result)
-                    uncertain = (
-                        response.status >= 500
-                        or result.get("_invalid_json")
-                        or any(failure_data.get(key) for key in (
-                            "transaction_id", "order_id", "id", "qr_string", "checkout_url"
-                        ))
-                        or result.get("success") is not False
+            blocked = await prepare(provider)
+            if blocked:
+                return None, blocked
+            healthy = False
+            try:
+                async with session.post(
+                    f"{AUTOGOPAY_BASE_URL}{_GATEWAY_CREATE_PATHS[provider]}",
+                    json={"amount": int(amount)},
+                    headers=_autogopay_headers(),
+                    timeout=AUTOGOPAY_HTTP_TIMEOUT,
+                    allow_redirects=False,
+                ) as response:
+                    result = await _read_json_response(response)
+                    data = _extract_autogopay_data(result)
+                    normalize = (
+                        _normalize_autogopay_transaction if provider == 'gopay'
+                        else _normalize_shopeepay_transaction
                     )
-                    return None, "uncertain" if uncertain else "definitive"
-                data = _extract_autogopay_data(result)
-                normalized = _normalize_autogopay_transaction(data, amount)
-                if not normalized.get("provider_transaction_id") or not normalized.get("qr_string"):
-                    logger.error("[AUTOGOPAY] Respons generate tidak lengkap")
-                    _autogopay_record_failure()
-                    return None, "uncertain"
-                _autogopay_record_success()
-                return normalized, None
-    except asyncio.TimeoutError:
-        _autogopay_record_failure()
-        logger.error("[AUTOGOPAY] Timeout saat membuat transaksi QRIS.")
-    except aiohttp.ClientError as e:
-        _autogopay_record_failure()
-        logger.error(f"[AUTOGOPAY] Gangguan koneksi saat membuat QRIS: {e}")
-    except Exception as e:
-        logger.error(f"[AUTOGOPAY] Error saat membuat QRIS: {e}", exc_info=True)
+                    invoice = normalize(data, amount)
+                    accepted = 200 <= response.status < 300 and result.get("success") is not False
+                    provider_id = invoice.get('provider_transaction_id')
+                    valid_identity = (
+                        isinstance(provider_id, (str, int)) and not isinstance(provider_id, bool)
+                        and 0 < len(str(provider_id).strip()) <= 200
+                        and _payment_amount(data.get('amount', amount)) == amount
+                        and _payment_amount(data.get('fee', 0)) >= 0
+                    )
+                    if accepted and valid_identity:
+                        invoice['provider_transaction_id'] = str(provider_id).strip()
+                        qr = invoice.get('qr_string')
+                        if isinstance(qr, str) and qr.strip() and len(qr) <= 4096:
+                            healthy = True
+                            return invoice, 'ok'
+                        # Retain a confirmed ID even when the QR cannot be shown.
+                        invoice.update(qr_string='', payment_number='')
+                        return invoice, 'uncertain'
+                    explicit_rejection = (
+                        (200 <= response.status < 300 or response.status in (400, 401, 403, 404, 422))
+                        and result.get('success') is False and not result.get('_invalid_json')
+                        and not any(data.get(key) for key in (
+                            'transaction_id', 'order_id', 'order_sn', 'id', 'qr_string',
+                            'payment_number', 'qr_url', 'checkout_url',
+                        ))
+                    )
+                    logger.warning("[PAYMENT] %s generate HTTP %s (%s)", _GATEWAY_LABELS[provider],
+                                   response.status, "rejected" if explicit_rejection else "unconfirmed")
+                    return None, 'definitive' if explicit_rejection else 'uncertain'
+            except aiohttp.ClientConnectorError as exc:
+                logger.warning("[PAYMENT] %s koneksi belum terbuka (%s)", _GATEWAY_LABELS[provider],
+                               type(exc).__name__)
+                return None, 'definitive'
+            except (asyncio.TimeoutError, aiohttp.ClientError, ValueError, TypeError) as exc:
+                logger.warning("[PAYMENT] %s generate %s", _GATEWAY_LABELS[provider], type(exc).__name__)
+                return None, 'uncertain'
     finally:
-        _record_latency("autogopay-create", _time.monotonic() - started)
-    return None, "uncertain"
+        if lease is not None:
+            _finish_gateway_create(provider, circuit, lease, healthy)
+        _record_latency(f"{provider}-create", _time.monotonic() - started)
 
 
-async def _autogopay_create_transaction(amount: int):
-    """Kompatibilitas untuk call-site lama yang hanya membutuhkan data QR."""
-    data, _failure = await _autogopay_create_transaction_detailed(amount)
-    return data
+class _GatewayStatusUnavailable(Exception):
+    pass
 
 
-async def _autogopay_create_shopeepay_transaction(amount: int):
-    """Buat QRIS ShopeePay merchant melalui endpoint AutoGoPay."""
-    if not AUTOGOPAY_API_KEY:
-        return None
-    started = _time.monotonic()
-    try:
-        semaphore = await _get_autogopay_semaphore()
-        async with semaphore:
-            session = await get_http_session()
-            async with session.post(
-                f"{AUTOGOPAY_BASE_URL}/shopeepay/qris/create",
-                json={"amount": int(amount)},
-                headers=_autogopay_headers(),
-                timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            ) as response:
-                result = await _read_json_response(response)
-                if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    logger.error("[SHOPEEPAY] Gagal generate QRIS HTTP %s", response.status)
-                    return None
-                data = _extract_autogopay_data(result)
-                normalized = _normalize_shopeepay_transaction(data, amount)
-                if not normalized.get("provider_transaction_id") or not normalized.get("qr_string"):
-                    logger.error("[SHOPEEPAY] Respons generate tidak lengkap")
-                    return None
-                return normalized
-    except asyncio.TimeoutError:
-        logger.error("[SHOPEEPAY] Timeout saat membuat transaksi QRIS.")
-    except aiohttp.ClientError as e:
-        logger.error(f"[SHOPEEPAY] Gangguan koneksi saat membuat QRIS: {e}")
-    except Exception as e:
-        logger.error(f"[SHOPEEPAY] Error saat membuat QRIS: {e}", exc_info=True)
-    finally:
-        _record_latency("shopeepay-create", _time.monotonic() - started)
-    return None
-
-
-async def _autogopay_get_shopeepay_status(order_sn: str, fallback_amount: int = 0):
+async def _fetch_shopeepay_status(order_sn: str, fallback_amount: int = 0):
     """Cek status QR ShopeePay berdasarkan order_sn."""
     if not AUTOGOPAY_API_KEY or not order_sn:
         return None
     started = _time.monotonic()
     try:
-        semaphore = await _get_autogopay_semaphore()
-        async with semaphore:
-            session = await get_http_session()
-            async with session.get(
-                f"{AUTOGOPAY_BASE_URL}/shopeepay/qris/status",
-                params={"order_sn": str(order_sn)},
-                headers=_autogopay_headers(),
-                timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            ) as response:
-                result = await _read_json_response(response)
-                if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    logger.warning("[SHOPEEPAY] Gagal cek status HTTP %s", response.status)
-                    _record_gateway_observation("ShopeePay", False)
-                    return None
-                data = _extract_autogopay_data(result)
-                if data.get("order_sn") is not None and str(data["order_sn"]) != str(order_sn):
-                    logger.error("[SHOPEEPAY] ID status tidak cocok; respons ditolak.")
-                    _record_gateway_observation("ShopeePay", False)
-                    return None
-                normalized = _normalize_shopeepay_transaction(data, fallback_amount)
-                if normalized["status"] == "completed" and (
-                    _payment_amount(data.get("amount")) != _safe_int(fallback_amount)
-                    or _safe_int(fallback_amount) <= 0
-                ):
-                    logger.error("[SHOPEEPAY] Nominal status tidak cocok; respons ditolak.")
-                    _record_gateway_observation("ShopeePay", False)
-                    return None
-                normalized["provider_transaction_id"] = (
-                    normalized.get("provider_transaction_id") or str(order_sn)
-                )
-                _record_gateway_observation("ShopeePay", True)
-                return normalized
+        session = await get_http_session()
+        async with session.get(
+            f"{AUTOGOPAY_BASE_URL}/shopeepay/qris/status",
+            params={"order_sn": str(order_sn)},
+            headers=_autogopay_headers(),
+            timeout=AUTOGOPAY_HTTP_TIMEOUT,
+            allow_redirects=False,
+        ) as response:
+            result = await _read_json_response(response)
+            if response.status == 429 or response.status >= 500 or result.get('_invalid_json'):
+                raise _GatewayStatusUnavailable
+            if response.status < 200 or response.status >= 300 or result.get("success") is False:
+                logger.warning("[SHOPEEPAY] Gagal cek status HTTP %s", response.status)
+                return None
+            data = _extract_autogopay_data(result)
+            if data.get("order_sn") is not None and str(data["order_sn"]) != str(order_sn):
+                logger.error("[SHOPEEPAY] ID status tidak cocok; respons ditolak.")
+                return None
+            normalized = _normalize_shopeepay_transaction(data, fallback_amount)
+            if normalized["status"] == "completed" and (
+                _payment_amount(data.get("amount")) != _safe_int(fallback_amount)
+                or _safe_int(fallback_amount) <= 0
+            ):
+                logger.error("[SHOPEEPAY] Nominal status tidak cocok; respons ditolak.")
+                return None
+            normalized["provider_transaction_id"] = (
+                normalized.get("provider_transaction_id") or str(order_sn)
+            )
+            return normalized
+    except _GatewayStatusUnavailable:
+        raise
     except asyncio.TimeoutError:
         logger.warning(f"[SHOPEEPAY] Timeout cek status {order_sn}")
     except aiohttp.ClientError as e:
@@ -1586,61 +1587,56 @@ async def _autogopay_get_shopeepay_status(order_sn: str, fallback_amount: int = 
         logger.error(f"[SHOPEEPAY] Error cek status {order_sn}: {e}", exc_info=True)
     finally:
         _record_latency("shopeepay-status", _time.monotonic() - started)
-    _record_gateway_observation("ShopeePay", False)
-    return None
+    raise _GatewayStatusUnavailable
 
 
-async def _autogopay_get_status(transaction_id: str, fallback_amount: int = 0):
+async def _fetch_gopay_status(transaction_id: str, fallback_amount: int = 0):
     if not AUTOGOPAY_API_KEY or not transaction_id:
-        return None
-    if _autogopay_circuit_is_open():
         return None
     started = _time.monotonic()
     try:
-        semaphore = await _get_autogopay_semaphore()
-        async with semaphore:
-            session = await get_http_session()
-            async with session.post(
-                f"{AUTOGOPAY_BASE_URL}/qris/status",
-                json={"transaction_id": transaction_id},
-                headers=_autogopay_headers(),
-                timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            ) as response:
-                result = await _read_json_response(response)
-                if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    if response.status == 429 or response.status >= 500:
-                        _autogopay_record_failure()
-                    logger.warning("[AUTOGOPAY] Gagal cek status HTTP %s", response.status)
-                    return None
-                data = _extract_autogopay_data(result)
-                response_id = data.get("transaction_id") or data.get("id")
-                if response_id is not None and str(response_id) != str(transaction_id):
-                    logger.error("[AUTOGOPAY] ID status tidak cocok; respons ditolak.")
-                    return None
-                normalized = _normalize_autogopay_transaction(data, fallback_amount)
-                # The status docs do not require an amount field. Preserve the
-                # authenticated transaction lookup contract when it is absent;
-                # an explicit amount must still match the persisted invoice.
-                if normalized["status"] == "completed" and (
-                    _safe_int(fallback_amount) <= 0 or
-                    ("amount" in data and _payment_amount(data.get("amount")) != _safe_int(fallback_amount))
-                ):
-                    logger.error("[AUTOGOPAY] Nominal status tidak cocok; respons ditolak.")
-                    return None
-                normalized["provider_transaction_id"] = normalized.get("provider_transaction_id") or transaction_id
-                _autogopay_record_success()
-                return normalized
+        session = await get_http_session()
+        async with session.post(
+            f"{AUTOGOPAY_BASE_URL}/qris/status",
+            json={"transaction_id": transaction_id},
+            headers=_autogopay_headers(),
+            timeout=AUTOGOPAY_HTTP_TIMEOUT,
+            allow_redirects=False,
+        ) as response:
+            result = await _read_json_response(response)
+            if response.status == 429 or response.status >= 500 or result.get('_invalid_json'):
+                raise _GatewayStatusUnavailable
+            if response.status < 200 or response.status >= 300 or result.get("success") is False:
+                logger.warning("[AUTOGOPAY] Gagal cek status HTTP %s", response.status)
+                return None
+            data = _extract_autogopay_data(result)
+            response_id = data.get("transaction_id") or data.get("id")
+            if response_id is not None and str(response_id) != str(transaction_id):
+                logger.error("[AUTOGOPAY] ID status tidak cocok; respons ditolak.")
+                return None
+            normalized = _normalize_autogopay_transaction(data, fallback_amount)
+            # The status docs do not require an amount field. Preserve the
+            # authenticated transaction lookup contract when it is absent;
+            # an explicit amount must still match the persisted invoice.
+            if normalized["status"] == "completed" and (
+                _safe_int(fallback_amount) <= 0 or
+                ("amount" in data and _payment_amount(data.get("amount")) != _safe_int(fallback_amount))
+            ):
+                logger.error("[AUTOGOPAY] Nominal status tidak cocok; respons ditolak.")
+                return None
+            normalized["provider_transaction_id"] = normalized.get("provider_transaction_id") or transaction_id
+            return normalized
+    except _GatewayStatusUnavailable:
+        raise
     except asyncio.TimeoutError:
-        _autogopay_record_failure()
         logger.warning(f"[AUTOGOPAY] Timeout cek status transaksi {transaction_id}")
     except aiohttp.ClientError as e:
-        _autogopay_record_failure()
         logger.warning(f"[AUTOGOPAY] Gangguan koneksi cek status {transaction_id}: {e}")
     except Exception as e:
         logger.error(f"[AUTOGOPAY] Error cek status {transaction_id}: {e}", exc_info=True)
     finally:
         _record_latency("autogopay-status", _time.monotonic() - started)
-    return None
+    raise _GatewayStatusUnavailable
 
 
 async def _autogopay_cancel_transaction(transaction_id: str):
@@ -1660,17 +1656,12 @@ async def _autogopay_cancel_transaction(transaction_id: str):
             ) as response:
                 result = await _read_json_response(response)
                 if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                    if response.status == 429 or response.status >= 500:
-                        _autogopay_record_failure()
                     logger.warning("[AUTOGOPAY] Gagal cancel HTTP %s", response.status)
                     return None
-                _autogopay_record_success()
                 return result
     except asyncio.TimeoutError:
-        _autogopay_record_failure()
         logger.warning(f"[AUTOGOPAY] Timeout cancel transaksi {transaction_id}")
     except aiohttp.ClientError as e:
-        _autogopay_record_failure()
         logger.warning(f"[AUTOGOPAY] Gangguan koneksi cancel {transaction_id}: {e}")
     except Exception as e:
         logger.error(f"[AUTOGOPAY] Error cancel {transaction_id}: {e}", exc_info=True)
@@ -1679,20 +1670,53 @@ async def _autogopay_cancel_transaction(transaction_id: str):
     return None
 
 
-async def create_transaction_qris(order_id, amount, description):
-    """Buat QR GoPay sebagai utama, ShopeePay sebagai fallback aman."""
-    del order_id, description
-    gopay_data, failure_kind = await _autogopay_create_transaction_detailed(amount)
-    if gopay_data:
-        return gopay_data
-    if SHOPEEPAY_FALLBACK_ENABLED and failure_kind in {"definitive", "circuit"}:
-        logger.warning("[PAYMENT] GoPay gagal; mencoba fallback ShopeePay.")
-        return await _autogopay_create_shopeepay_transaction(amount)
-    logger.error(
-        "[PAYMENT] GoPay tidak memberi hasil pasti (%s); fallback ShopeePay dilewati.",
-        failure_kind or "unknown",
-    )
-    return None
+async def _query_gateway_status(provider, fetch, transaction_id, amount):
+    if not AUTOGOPAY_API_KEY or not transaction_id:
+        return None
+    circuit = _gateway_status_circuits[provider]
+    if circuit.blocked(_time.monotonic()):
+        return None
+    semaphore = await _get_autogopay_semaphore()
+    async with semaphore:
+        lease = circuit.begin(_time.monotonic())
+        if lease is None:
+            return None
+        healthy = None
+        try:
+            result = await fetch(transaction_id, amount)
+            healthy = True
+            return result
+        except _GatewayStatusUnavailable:
+            healthy = False
+            return None
+        finally:
+            circuit.finish(lease, healthy, _time.monotonic())
+
+
+async def _autogopay_get_status(transaction_id, fallback_amount=0):
+    return await _query_gateway_status('gopay', _fetch_gopay_status, transaction_id, fallback_amount)
+
+
+async def _autogopay_get_shopeepay_status(order_sn, fallback_amount=0):
+    return await _query_gateway_status('shopeepay', _fetch_shopeepay_status, order_sn, fallback_amount)
+
+
+async def create_transaction_qris(amount, prepare):
+    """Try another gateway only when the primary did not accept this order."""
+    invoice, outcome = await _create_gateway_qr('gopay', amount, prepare)
+    if outcome not in {'definitive', 'circuit'}:
+        return invoice, outcome
+    if SHOPEEPAY_FALLBACK_ENABLED:
+        invoice, outcome = await _create_gateway_qr('shopeepay', amount, prepare)
+        if invoice is not None and outcome == 'ok':
+            _gateway_notice('failover', "Failover aktif. Order baru yang dialihkan memakai ShopeePay.")
+            return invoice, outcome
+        if outcome not in {'definitive', 'circuit'}:
+            if all(circuit.degraded for circuit in _gateway_create_circuits.values()):
+                _gateway_notice('both-unavailable', "Seluruh gateway pembayaran tidak tersedia.")
+            return invoice, outcome
+    _gateway_notice('both-unavailable', "Seluruh gateway pembayaran yang dapat dipakai sedang tidak tersedia.")
+    return None, 'unavailable'
 
 
 async def get_transaction_detail(order_id, amount):
@@ -2587,22 +2611,20 @@ SELECT
     CASE
         WHEN o.id IS NULL THEN NULL
         ELSE row_to_json(o)::text
-    END AS active_json
+    END AS active_json,
+    held.order_id AS unresolved_order_id
 FROM (SELECT 1) AS seed
 LEFT JOIN LATERAL (
-    SELECT expires_at
-    FROM cooldowns
-    WHERE user_id = $1
-    LIMIT 1
+    SELECT expires_at FROM cooldowns WHERE user_id = $1 LIMIT 1
 ) c ON TRUE
 LEFT JOIN LATERAL (
-    SELECT *
-    FROM orders
-    WHERE user_id = $1
-      AND status IN ('waiting', 'pending')
-    ORDER BY id DESC
-    LIMIT 1
+    SELECT * FROM orders WHERE user_id = $1 AND status IN ('waiting', 'pending')
+    ORDER BY id DESC LIMIT 1
 ) o ON TRUE
+LEFT JOIN LATERAL (
+    SELECT order_id FROM orders WHERE user_id = $1 AND status = 'invoice_unresolved'
+    LIMIT 1
+) held ON TRUE
 """
 
 
@@ -2613,6 +2635,7 @@ def _decode_start_snapshot(row):
             "cooldown_minutes": 0,
             "cooldown_expires_at": None,
             "active": None,
+            "unresolved_order_id": None,
         }
     active = None
     active_json = row.get("active_json")
@@ -2626,6 +2649,7 @@ def _decode_start_snapshot(row):
         "cooldown_minutes": int(row.get("cooldown_minutes") or 0),
         "cooldown_expires_at": row.get("cooldown_expires_at"),
         "active": active,
+        "unresolved_order_id": row.get("unresolved_order_id"),
     }
 
 
@@ -2658,7 +2682,7 @@ def _get_start_snapshot_sync(user_id: int):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             uid = int(user_id)
-            c.execute(query, (uid, uid, uid))
+            c.execute(query, (uid, uid, uid, uid))
             return _decode_start_snapshot(c.fetchone())
 
 
@@ -3376,6 +3400,75 @@ async def save_order(user_id, user_name, paket_id, order_id, harga_dibayar=0, or
     _active_order_cache_set(user_id, order)
     return order
 
+_INVOICE_UNRESOLVED = 'invoice_unresolved'
+
+
+def _reserve_invoice_sync(user_id, user_name, paket_id, order_id, amount, changes, provider):
+    with db_session_safe() as conn, conn, conn.cursor() as cursor:
+        # Serialize reservations for one buyer across processes. Release before network I/O.
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", (-int(user_id),))
+        cursor.execute(
+            """WITH active AS (
+                   SELECT order_id, status FROM orders
+                   WHERE user_id=%s AND status IN ('waiting','pending','invoice_unresolved')
+                   ORDER BY id DESC LIMIT 1
+               ), reservation AS (
+                   INSERT INTO orders (user_id, user_name, paket_id, order_id, status, waktu,
+                                       harga_dibayar, order_changes, payment_provider, provider_status)
+                   SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,'create_unconfirmed'
+                   WHERE NOT EXISTS (SELECT FROM active)
+               )
+               SELECT * FROM active""",
+            (user_id, user_id, user_name, paket_id, order_id, _INVOICE_UNRESOLVED,
+             now_wib().strftime("%H:%M - %d/%m/%Y"), amount, changes, provider),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def _switch_invoice_provider_sync(order_id, previous, provider):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute(
+            """UPDATE orders SET payment_provider=%s WHERE order_id=%s
+               AND status='invoice_unresolved' AND payment_provider=%s
+               AND provider_transaction_id IS NULL RETURNING id""",
+            (provider, order_id, previous),
+        )
+        return cursor.fetchone() is not None
+
+
+def _finish_invoice_creation_sync(order_id, provider, invoice=None, expiry=None):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        if invoice is None:
+            cursor.execute(
+                """UPDATE orders SET status='invoice_failed', provider_status='create_rejected'
+                   WHERE order_id=%s AND status='invoice_unresolved' AND payment_provider=%s
+                   AND provider_transaction_id IS NULL RETURNING *""", (order_id, provider),
+            )
+        else:
+            cursor.execute(
+                """UPDATE orders SET status='waiting', harga_dibayar=%s, provider_transaction_id=%s,
+                          provider_order_id=%s, provider_status=%s, payment_expires_at=%s,
+                          checkout_url=%s, qr_url=%s
+                   WHERE order_id=%s AND status='invoice_unresolved' AND payment_provider=%s
+                   AND provider_transaction_id IS NULL RETURNING *""",
+                (invoice['amount'] + invoice['fee'], invoice['provider_transaction_id'],
+                 invoice.get('provider_order_id'), invoice.get('provider_status'), expiry,
+                 invoice.get('checkout_url'), invoice.get('qr_url'), order_id, provider),
+            )
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def _unresolved_invoice_text(order_id):
+    return (
+        "⏳ Status pembuatan invoice belum pasti. Pesanan ini sedang menunggu pengecekan.\n"
+        f"Order ID: {order_id}\n"
+        "Hubungi admin dengan Order ID ini jika invoice belum muncul. "
+        "Invoice kedua untuk pesanan ini diblokir sementara."
+    )
+
+
 # =================== BAN DB FUNCTIONS ===================
 
 _banned_cache: dict = {}
@@ -3573,6 +3666,8 @@ async def set_setting(key, value):
     async with _setting_lock(key):
         await run_db_admin(_set_setting_sync, key, value)
         _settings_cache_del(key)
+        if key == 'maintenance' or key in _MAINTENANCE_TEXTS:
+            _settings_cache_set(key, _normalize_setting_value(key, None if value is None else str(value)))
 
 
 def _parse_catalog_page_size(value):
@@ -4080,36 +4175,83 @@ def _previously_granted(order):
 
 # =================== MAINTENANCE ===================
 
+_MAINTENANCE_MESSAGE = (
+    "🛠 BOT SEDANG MAINTENANCE\n\n"
+    "━━━━━━━━━━━━━━━━━━\n\n"
+    "Saat ini layanan sedang dalam pemeliharaan sementara.\n\n"
+    "Silakan coba kembali beberapa saat lagi. Terima kasih atas kesabarannya."
+)
+_MAINTENANCE_TOAST = "⏳ Bot sedang maintenance."
+_MAINTENANCE_TEXTS = {
+    'maintenance_message': (_MAINTENANCE_MESSAGE, 4096, 'pesan maintenance'),
+    'maintenance_toast': (_MAINTENANCE_TOAST, 200, 'teks toast'),
+}
+
+
 async def is_maintenance() -> bool:
     return await get_setting('maintenance') == '1'
 
 
-async def _reject_new_invoice_during_maintenance(query, context, user_id: int) -> bool:
-    """Blokir invoice baru saat maintenance tanpa mengganggu invoice yang sudah ada."""
-    if not await is_maintenance():
+def _maintenance_message_target(update):
+    message = getattr(update, 'message', None)
+    if message is None or _private_actor(update):
+        return message
+    # Group messages are public traffic. Only intercept commands directed to this bot.
+    entities = getattr(message, 'entities', ())
+    commands = (getattr(message, 'text', None) or '').split(maxsplit=1)
+    if commands and entities and entities[0].type == MessageEntity.BOT_COMMAND and entities[0].offset == 0:
+        command = commands[0]
+        _, _, recipient = command.partition('@')
+        if not recipient or recipient.casefold() == message.get_bot().username.casefold():
+            return message
+    return None
+
+
+async def _intercept_maintenance(update) -> bool:
+    hit, state = _settings_cache_get('maintenance')
+    if hit and state != '1':
+        return False
+    query = getattr(update, 'callback_query', None)
+    message = _maintenance_message_target(update) if query is None else None
+    if query is None and message is None:
+        return False
+    if not hit and not await is_maintenance():
+        return False
+    user = getattr(update, 'effective_user', None)
+    if user is not None and await is_admin(user.id):
         return False
 
-    notice = (
-        "⚠️ BOT SEDANG MAINTENANCE\n\n"
-        "Pembelian sementara ditutup.\n"
-        "Silakan coba lagi nanti."
-    )
     try:
         if query is not None:
-            # Alert callback tidak membuat pesan baru sehingga chat tetap bersih.
-            await query.answer(notice, show_alert=True)
+            toast = await get_setting('maintenance_toast', _MAINTENANCE_TOAST)
+            await query.answer(text=toast, show_alert=False, cache_time=0)
         else:
-            await context.bot.send_message(chat_id=user_id, text=notice)
-    except Exception:
-        if query is not None:
-            try:
-                if getattr(query.message, 'photo', None):
-                    await query.message.edit_caption(notice)
-                else:
-                    await query.edit_message_text(notice)
-            except Exception:
-                await _callback_feedback(query, context, notice)
+            text = await get_setting('maintenance_message', _MAINTENANCE_MESSAGE)
+            await message.reply_text(text, parse_mode=None)
+    except telegram.error.TelegramError as exc:
+        logger.warning("[MAINTENANCE] Respons Telegram gagal (%s)", type(exc).__name__)
     return True
+
+
+async def _maintenance_dispatch_guard(update, context):
+    if await _intercept_maintenance(update):
+        raise ApplicationHandlerStop
+
+
+def _reset_maintenance_texts_sync():
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM settings WHERE key = ANY(%s)", (list(_MAINTENANCE_TEXTS),))
+
+
+async def _reset_maintenance_texts():
+    async with AsyncExitStack() as stack:
+        for key in sorted(_MAINTENANCE_TEXTS):
+            await stack.enter_async_context(_setting_lock(key))
+        await run_db_admin(_reset_maintenance_texts_sync)
+        for key in _MAINTENANCE_TEXTS:
+            _settings_cache_del(key)
+            _settings_cache_set(key, None)
+
 
 # =================== NOTIFIKASI ORDER ===================
 
@@ -4171,6 +4313,8 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         'cancelled': '❌ ORDER CANCELLED',
         'expired': '⏰ ORDER EXPIRED',
         'rejected': '🚫 ORDER REJECTED',
+        'invoice_unresolved': '⚠️ PEMBUATAN INVOICE BELUM TERKONFIRMASI',
+        'invoice_failed': '❌ PEMBUATAN INVOICE GAGAL',
     }
     DELIVERY_LABEL = {
         'sent': '✅ Sudah dikirim',
@@ -4197,6 +4341,11 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         f"🕒 Waktu   : {_compact_waktu(order.get('waktu', '-'))}"
     )
 
+    if order.get('status') == _INVOICE_UNRESOLVED:
+        text += (
+            f"\n💳 Gateway: {esc(order.get('payment_provider') or '—')}\n"
+            "Pembuatan ulang tertahan. Rekonsiliasi dengan bukti dari gateway sebelum membuka pesanan."
+        )
     if order.get('delivery_error'):
         text += f"\n📝 {esc(order['delivery_error'][:300])}"
 
@@ -4316,7 +4465,6 @@ def _menu_setting_defaults():
         'link_admin': ADMIN_URL,
         'main_group_button_name': '👥 Grup Hyper Family',
         'main_group_button_link': '',
-        'maintenance': 'off',
         _MENU_PHOTO_SETTING: '',
     }
 
@@ -4585,38 +4733,6 @@ async def _clear_user_notice(context, user_id: int, key: str, label: str):
         await _safe_delete_chat_message(context.bot, user_id, message_id, label)
 
 
-async def _send_single_maintenance_notice(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
-    """Tampilkan satu notice maintenance; /start berulang hanya mengganti notice lama."""
-    chat_id = update.effective_chat.id
-    async with _get_user_notice_lock(user_id):
-        if update.message:
-            await _safe_delete_chat_message(
-                context.bot, chat_id, update.message.message_id, "pesan /start user"
-            )
-
-        last_msg_id = context.user_data.get('_maintenance_notice_msg_id')
-        if last_msg_id:
-            await _safe_delete_chat_message(
-                context.bot, chat_id, last_msg_id, "pesan maintenance lama"
-            )
-
-        msg = await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                "⚙️ <b>BOT SEDANG MAINTENANCE</b>\n"
-                "━━━━━━━━━━━━━━━━━━━━\n\n"
-                "Bot sedang diperbaiki sementara.\n"
-                "Invoice baru ditutup sampai maintenance selesai.\n"
-                "Invoice yang sudah dibuat tetap diproses.\n\n"
-                f"Hubungi admin: {ADMIN_USERNAME}"
-            ),
-            parse_mode="HTML",
-        )
-        context.user_data['_maintenance_notice_msg_id'] = msg.message_id
-        simpan_msg_user(context, user_id, msg.message_id)
-        await hapus_msg_user_lama(context, user_id, keep_last=1)
-
-
 async def _send_single_cooldown_notice(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int, sisa: int):
     """Kirim satu pesan cooldown saja agar chat tidak numpuk saat user spam /start."""
     chat_id = update.effective_chat.id
@@ -4868,7 +4984,8 @@ async def _event_loop_lag_monitor():
 
 async def _prewarm_hot_settings():
     defaults = _menu_setting_defaults()
-    defaults.update(notif_channel_id='', testimoni_channel_id='')
+    defaults.update(notif_channel_id='', testimoni_channel_id='', maintenance='0')
+    defaults.update({key: spec[0] for key, spec in _MAINTENANCE_TEXTS.items()})
     settings = await get_settings(defaults)
     target = str(settings.get('testimoni_channel_id') or '').strip()
     if not target:
@@ -5163,29 +5280,16 @@ async def _refresh_active_order_status(bot, active: dict, paket: dict, user_name
 async def _start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, trace=None):
     user_id = update.effective_user.id
 
-    # Admin/maintenance sudah memakai cache; tiga pemeriksaan buyer digabung
-    # menjadi satu snapshot DB agar cache miss tidak membuat tiga round-trip.
+    # Tiga pemeriksaan buyer digabung agar cache miss memakai satu round-trip.
     snapshot, settings = await asyncio.gather(
         get_start_snapshot(user_id),
         get_settings(_menu_setting_defaults()),
     )
-    maint = settings['maintenance'] == '1'
     banned = snapshot['banned']
     sisa = snapshot['cooldown_minutes']
     active = snapshot['active']
     if trace:
         trace.mark("buyer-checks")
-
-    if maint and not active and not await is_admin(user_id, context):
-        await _send_single_maintenance_notice(update, context, user_id)
-        return
-
-    # Setelah maintenance selesai, atau saat ada invoice lama yang harus
-    # dilanjutkan, bersihkan notice maintenance yang tersimpan.
-    notice_id = context.user_data.pop('_maintenance_notice_msg_id', None)
-    if notice_id:
-        spawn_background(_safe_delete_chat_message(context.bot, user_id, notice_id, "pesan maintenance lama"),
-                         name=f"start-clean-notice-{user_id}")
 
     if banned:
         await update.message.reply_text(
@@ -5199,6 +5303,9 @@ async def _start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, tra
 
     if sisa > 0:
         await _send_single_cooldown_notice(update, context, user_id, sisa)
+        return
+    if not active and (unresolved := snapshot.get('unresolved_order_id')):
+        await update.message.reply_text(_unresolved_invoice_text(unresolved), parse_mode=None)
         return
     if active:
         paket = await get_product(active["paket_id"])
@@ -5519,9 +5626,6 @@ async def confirm_buy_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             trace.mark("active-order")
             return
 
-        if await _reject_new_invoice_during_maintenance(query, context, user_id):
-            return
-
         if sisa > 0:
             await _show_cooldown_alert(query, sisa)
             return
@@ -5575,9 +5679,6 @@ async def prereq_buy_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
             await _callback_feedback(query, context, "⏳ Kamu sudah punya invoice aktif! Batalkan dulu.")
             return
 
-        if await _reject_new_invoice_during_maintenance(query, context, user_id):
-            return
-
         if sisa > 0:
             await _show_cooldown_alert(query, sisa)
             return
@@ -5625,13 +5726,18 @@ async def _post_invoice_created_tasks(bot, context, user_id: int, order_id: str,
         logger.error(f"[ORDER] Gagal menjalankan tugas setelah invoice {order_id}: {e}", exc_info=True)
 
 
+async def _invoice_creation_message(loading_msg, update, context, user_id, text):
+    try:
+        await telegram_retry(lambda: loading_msg.edit_text(text, parse_mode=None), label="tampilkan status invoice")
+        msg = loading_msg
+    except telegram.error.TelegramError:
+        msg = await context.bot.send_message(chat_id=update.effective_chat.id, text=text, parse_mode=None)
+    simpan_msg_user(context, user_id, msg.message_id)
+    await hapus_msg_user_lama(context, user_id, keep_last=2)
+
+
 @emoji_surface('invoice')
 async def _buat_order_baru(update, context, query, user_id, user_name, paket, order_changes=0, perf_trace=None):
-    # Guard terakhir untuk callback lama/race saat admin mengaktifkan maintenance
-    # tepat ketika buyer menekan tombol konfirmasi.
-    if await _reject_new_invoice_during_maintenance(query, context, user_id):
-        return False
-
     # A new invoice may edit this message outside the menu renderer.
     if query is not None:
         _forget_menu_render(query)
@@ -5658,92 +5764,79 @@ async def _buat_order_baru(update, context, query, user_id, user_name, paket, or
     rand_suffix = "".join(random.choices(string.ascii_uppercase + string.digits, k=4))
     order_id = f"HFB-{user_id}-{now_wib().strftime('%Y%m%d%H%M%S')}-{rand_suffix}"
 
-    trans_data = await create_transaction_qris(
-        order_id=order_id,
-        amount=paket["harga"],
-        description=f"Hyper Family Buy - {paket['nama']}"
-    )
-    if perf_trace:
-        perf_trace.mark("autogopay-create")
+    provider = None
+    existing = None
 
-    if not trans_data:
-        try:
-            await telegram_retry(
-                lambda: loading_msg.edit_text(
-                    "❌ Gagal membuat invoice. Silakan coba lagi.\nKetik /start untuk memulai ulang."
-                ),
-                label="tampilkan gagal membuat invoice",
+    async def prepare(next_provider):
+        nonlocal provider, existing
+        if provider is None:
+            existing = await run_db(
+                _reserve_invoice_sync, user_id, user_name, paket['paket_id'], order_id,
+                paket['harga'], order_changes, next_provider,
             )
-            msg = loading_msg
-        except Exception:
-            msg = await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="❌ Gagal membuat invoice. Silakan coba lagi.\nKetik /start untuk memulai ulang.",
-            )
-        simpan_msg_user(context, user_id, msg.message_id)
-        await hapus_msg_user_lama(context, user_id, keep_last=2)
-        return
-
-    qris_string = trans_data.get('qr_string') or trans_data.get('payment_number', '')
-    if not qris_string:
-        try:
-            await telegram_retry(
-                lambda: loading_msg.edit_text(
-                    "❌ Gagal membuat QRIS. Silakan coba lagi.\nKetik /start untuk memulai ulang."
-                ),
-                label="tampilkan gagal membuat QRIS",
-            )
-            msg = loading_msg
-        except Exception:
-            msg = await context.bot.send_message(
-                chat_id=update.effective_chat.id,
-                text="❌ Gagal membuat QRIS. Silakan coba lagi.\nKetik /start untuk memulai ulang.",
-            )
-        simpan_msg_user(context, user_id, msg.message_id)
-        await hapus_msg_user_lama(context, user_id, keep_last=2)
-        return
-
-    amount = trans_data.get('amount', paket["harga"])
-    fee = trans_data.get('fee', 0)
-    total_payment = amount + fee
-
-    payment_provider = str(trans_data.get("payment_provider") or "gopay").lower()
-    expiry_dt = parse_provider_datetime(trans_data.get('expiry_time'))
-    if expiry_dt is None:
-        expiry_dt = now_wib() + timedelta(seconds=AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS)
-    timeout_secs = max(1, int((expiry_dt - now_wib()).total_seconds()))
-    expire = expiry_dt.strftime("%H:%M")
+            if existing:
+                return 'existing'
+            provider = next_provider
+            _invalidate_start_snapshot_cache(user_id)
+            # A buyer update may have been admitted before maintenance was turned on.
+            # Finish already-submitted requests, but do not dispatch a first request now.
+            if not order_changes and await is_maintenance() and not await is_admin(user_id):
+                return 'maintenance'
+        else:
+            if not await run_db(_switch_invoice_provider_sync, order_id, provider, next_provider):
+                raise RuntimeError("Invoice reservation no longer current")
+            provider = next_provider
+        return None
 
     try:
-        await save_order(
-            user_id, user_name, paket['paket_id'], order_id,
-            harga_dibayar=total_payment,
-            order_changes=order_changes,
-            payment_provider=payment_provider,
-            provider_transaction_id=trans_data.get('provider_transaction_id'),
-            provider_order_id=trans_data.get('provider_order_id'),
-            provider_status=trans_data.get('provider_status'),
-            payment_expires_at=expiry_dt,
-            checkout_url=trans_data.get('checkout_url'),
-            qr_url=trans_data.get('qr_url'),
-        )
+        trans_data, outcome = await create_transaction_qris(paket['harga'], prepare)
+        if perf_trace:
+            perf_trace.mark("autogopay-create")
+
+        if not trans_data:
+            if outcome == 'existing':
+                text = (
+                    _unresolved_invoice_text(existing['order_id'])
+                    if existing and existing['status'] == _INVOICE_UNRESOLVED
+                    else "⏳ Kamu sudah punya pesanan aktif. Ketik /start untuk melihatnya."
+                )
+            elif outcome == 'uncertain':
+                text = _unresolved_invoice_text(order_id)
+                _gateway_notice('unresolved', "Ada pembuatan invoice yang perlu direkonsiliasi. "
+                                "Cek order berstatus invoice_unresolved.")
+            else:
+                if provider is not None:
+                    await run_db(_finish_invoice_creation_sync, order_id, provider)
+                    _invalidate_start_snapshot_cache(user_id)
+                if outcome == 'maintenance':
+                    text = await get_setting('maintenance_message', _MAINTENANCE_MESSAGE)
+                else:
+                    text = "❌ Pembayaran sementara tidak tersedia. Silakan coba beberapa saat lagi."
+            await _invoice_creation_message(loading_msg, update, context, user_id, text)
+            return
+
+        qris_string = trans_data.get('qr_string') or trans_data.get('payment_number', '')
+        amount, fee = trans_data['amount'], trans_data['fee']
+        total_payment = amount + fee
+        expiry_dt = parse_provider_datetime(trans_data.get('expiry_time'))
+        if expiry_dt is None:
+            expiry_dt = now_wib() + timedelta(seconds=AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS)
+        timeout_secs = max(1, int((expiry_dt - now_wib()).total_seconds()))
+        expire = expiry_dt.strftime("%H:%M")
+        if not await run_db(_finish_invoice_creation_sync, order_id, provider, trans_data, expiry_dt):
+            raise RuntimeError("Unable to commit invoice reservation")
+        _invalidate_order_caches(user_id)
         if perf_trace:
             perf_trace.mark("save-order")
-    except Exception as e:
-        logger.error(f"[PAYMENT] Gagal menyimpan order {order_id}: {e}", exc_info=True)
-        if payment_provider != "shopeepay":
-            await _autogopay_cancel_transaction(trans_data.get('provider_transaction_id'))
-        msg = await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text="❌ Gagal menyimpan invoice. Silakan coba lagi.\nKetik /start untuk memulai ulang.",
-        )
-        simpan_msg_user(context, user_id, msg.message_id)
-        spawn_background(
-            _safe_delete_chat_message(
-                context.bot, update.effective_chat.id, loading_msg.message_id, "pesan loading gagal"
-            ),
-            name=f"delete-failed-loading-{order_id}"
-        )
+    except (psycopg2.Error, psycopg2.pool.PoolError, RuntimeError) as exc:
+        logger.error("[PAYMENT] Invoice %s belum terkonfirmasi (%s)", order_id, type(exc).__name__)
+        await _invoice_creation_message(loading_msg, update, context, user_id, _unresolved_invoice_text(order_id))
+        return
+
+    if not qris_string:
+        _start_payment_task(context.bot, order_id, paket['paket_id'], user_id, user_name,
+                            total_payment, timeout_seconds=timeout_secs, paket=paket)
+        await _invoice_creation_message(loading_msg, update, context, user_id, _unresolved_invoice_text(order_id))
         return
 
     try:
@@ -5989,9 +6082,6 @@ async def ganti_paket_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     await _fast_callback_ack(query)
 
-    if await _reject_new_invoice_during_maintenance(query, context, user_id):
-        return
-
     active = await get_active_order(user_id)
     if not active:
         await _callback_feedback(query, context, "❌ Tidak ada pesanan aktif.")
@@ -6040,9 +6130,6 @@ async def ganti_paket_konfirm(update: Update, context: ContextTypes.DEFAULT_TYPE
     user_id = query.from_user.id
     await _fast_callback_ack(query)
 
-    if await _reject_new_invoice_during_maintenance(query, context, user_id):
-        return
-
     new_paket_id = query.data.split("|", 1)[1]
     new_paket = await get_product(new_paket_id)
     if not new_paket:
@@ -6085,9 +6172,6 @@ async def ganti_paket_exec(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     user_name = query.from_user.full_name
     await _fast_callback_ack(query, "⏳ Memproses pergantian paket...")
-
-    if await _reject_new_invoice_during_maintenance(query, context, user_id):
-        return
 
     active = await get_active_order(user_id)
     if not active:
@@ -9480,6 +9564,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if _private_actor(update) and await is_admin(user_id, context):
+        if await _maintenance_text_input(update, context, text):
+            return
 
         catalog_prompt = context.user_data.get('awaiting_catalog_page_size')
         if catalog_prompt is not None:
@@ -10246,7 +10332,10 @@ def _gateway_health_lines():
             lines.append(f"{source} · Belum Diperiksa")
             continue
         healthy, observed_at = observation
-        lines.append(f"{source} · {'Normal' if healthy else 'Gangguan'} ({observed_at:%H:%M} WIB)")
+        provider = source.lower()
+        recovering = provider in _gateway_create_circuits and _gateway_create_circuits[provider].degraded
+        status = 'Gangguan/Pemulihan' if recovering else 'Normal' if healthy else 'Gangguan'
+        lines.append(f"{source} · {status} ({observed_at:%H:%M} WIB)")
     return lines
 
 
@@ -11096,7 +11185,6 @@ async def admpanel_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ch_status = f"✅ ID: <code>{esc(channel_id)}</code>" if channel_id else "🔕 Nonaktif"
     testi_ch_status = f"✅ ID: <code>{esc(testi_channel_id)}</code>" if testi_channel_id else "🔕 Nonaktif"
     maint_status = "⚙️ ON - bot maintenance" if maint_on else "✅ OFF - bot normal"
-    maint_btn_label = "🟢 Matikan Maintenance" if maint_on else "⚙️ Aktifkan Maintenance"
     link_testi = link_testi or '-'
     link_admin = link_admin or '-'
     group_name = group_name or '👥 Grup Hyper Family'
@@ -11116,7 +11204,7 @@ async def admpanel_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(maint_btn_label, callback_data="admpanel_setting_maintenance")],
+        [InlineKeyboardButton("🛠 Pengaturan Maintenance", callback_data="admpanel_setting_maintenance")],
         [
             InlineKeyboardButton("📢 Set Channel Notif", callback_data="admpanel_setting_channel_set"),
             InlineKeyboardButton("🔕 Matikan Notif",    callback_data="admpanel_setting_channel_off"),
@@ -11254,24 +11342,100 @@ async def admpanel_catalog_preview(update: Update, context: ContextTypes.DEFAULT
     await context.bot.send_photo(photo=BytesIO(base64.b64decode(_MENU_PHOTO_BASE64)), **options)
 
 
+_MAINTENANCE_PANEL = 'admpanel_setting_maintenance'
+
+
+def _maintenance_back(label="👈 Kembali"):
+    return InlineKeyboardButton(label, callback_data=_MAINTENANCE_PANEL)
+
+
+async def _render_maintenance_panel(edit, notice=""):
+    active = await is_maintenance()
+    text = (
+        "🛠 <b>PENGATURAN MAINTENANCE</b>\n\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"Status: {'Aktif' if active else 'Nonaktif'}\n"
+        "Admin Bypass: Aktif\n"
+        "Respons Tombol: Toast"
+    )
+    if notice:
+        text += f"\n\n{notice}"
+    buttons = [
+        [InlineKeyboardButton("Nonaktifkan Maintenance" if active else "Aktifkan Maintenance",
+                              callback_data=f"{_MAINTENANCE_PANEL}|{'off' if active else 'on'}")],
+        [InlineKeyboardButton("✏️ Edit Pesan Maintenance", callback_data=f"{_MAINTENANCE_PANEL}|message")],
+        [InlineKeyboardButton("✏️ Edit Teks Toast", callback_data=f"{_MAINTENANCE_PANEL}|toast")],
+        [InlineKeyboardButton("👁 Preview Maintenance", callback_data=f"{_MAINTENANCE_PANEL}|preview")],
+        [InlineKeyboardButton("↩️ Reset Pesan Default", callback_data=f"{_MAINTENANCE_PANEL}|reset")],
+        [InlineKeyboardButton("👈 Kembali", callback_data="admpanel_setting")],
+    ]
+    await edit(text=text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+
+
 @admin_callback
 @emoji_surface('admin_settings')
 async def admpanel_setting_maintenance(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    action = query.data.partition('|')[2]
+    clear_user_state(context)
+    if action == 'preview_toast':
+        await query.answer(text=await get_setting('maintenance_toast', _MAINTENANCE_TOAST),
+                           show_alert=False, cache_time=0)
+        return
     await query.answer()
-    was_on = await is_maintenance()
-    await set_setting('maintenance', '0' if was_on else '1')
-    if was_on:
-        msg = "✅ <b>Maintenance mode dinonaktifkan.</b>\n\nBot kembali normal - buyer bisa membuat invoice baru."
-    else:
-        msg = (
-            "⚙️ <b>Maintenance mode diaktifkan.</b>\n\n"
-            "Invoice baru ditutup. Invoice yang sudah dibuat tetap diproses."
+    if action in ('on', 'off'):
+        enabled = action == 'on'
+        await set_setting('maintenance', '1' if enabled else '0')
+        notice = "✅ Pengaturan disimpan."
+        if enabled:
+            notice += " Transaksi yang sedang diproses tetap berjalan."
+        await _render_maintenance_panel(query.edit_message_text, notice)
+    elif action in ('message', 'toast'):
+        key = f'maintenance_{action}'
+        _, limit, label = _MAINTENANCE_TEXTS[key]
+        context.user_data['awaiting_maintenance_text'] = key
+        await query.edit_message_text(
+            f"Kirim {label} baru sebagai teks biasa (1–{limit} karakter).",
+            parse_mode=None,
+            reply_markup=InlineKeyboardMarkup([[_maintenance_back("👈 Batal")]]),
         )
-    await query.edit_message_text(
-        msg, parse_mode="HTML",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Kembali ke Pengaturan", callback_data="admpanel_setting")]])
-    )
+    elif action == 'preview':
+        await query.edit_message_text(
+            await get_setting('maintenance_message', _MAINTENANCE_MESSAGE), parse_mode=None,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("👁 Preview Toast", callback_data=f"{_MAINTENANCE_PANEL}|preview_toast")],
+                [_maintenance_back()],
+            ]),
+        )
+    elif action == 'reset':
+        await query.edit_message_text(
+            "Kembalikan pesan maintenance dan teks toast ke default?",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✅ Ya, Reset", callback_data=f"{_MAINTENANCE_PANEL}|reset_confirm")],
+                [_maintenance_back("👈 Batal")],
+            ]),
+        )
+    elif action == 'reset_confirm':
+        await _reset_maintenance_texts()
+        await _render_maintenance_panel(query.edit_message_text, "✅ Pesan dan toast dikembalikan ke default.")
+    else:
+        await _render_maintenance_panel(query.edit_message_text)
+
+
+async def _maintenance_text_input(update, context, text) -> bool:
+    key = context.user_data.get('awaiting_maintenance_text')
+    if key not in _MAINTENANCE_TEXTS:
+        return False
+    _, limit, label = _MAINTENANCE_TEXTS[key]
+    # Match Telegram's UTF-16 length for text that includes emoji.
+    if not text or len(text.encode('utf-16-le')) // 2 > limit:
+        await update.message.reply_text(f"Kirim {label} dengan panjang 1–{limit} karakter.")
+        return True
+    await set_setting(key, text)
+    context.user_data.pop('awaiting_maintenance_text', None)
+    await _render_maintenance_panel(update.message.reply_text, "✅ Teks disimpan.")
+    return True
+
 
 @admin_callback
 @emoji_surface('admin_settings')
@@ -11752,6 +11916,10 @@ def main():
         builder = builder.concurrent_updates(BOT_CONCURRENT_UPDATES)
     app = builder.build()
     app.add_error_handler(global_error_handler)
+    if PerChatUpdateProcessor is None:
+        app.add_handler(CallbackQueryHandler(_maintenance_dispatch_guard), group=-100)
+        app.add_handler(MessageHandler(filters.ChatType.PRIVATE | filters.COMMAND,
+                                       _maintenance_dispatch_guard), group=-100)
 
     if _account_monitor is not None:
         _account_monitor.register(app)
@@ -11880,7 +12048,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admpanel_setting_testich_set,  pattern="^admpanel_setting_testich_set$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_testich_off,  pattern="^admpanel_setting_testich_off$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_channel_test, pattern="^admpanel_setting_channel_test$"))
-    app.add_handler(CallbackQueryHandler(admpanel_setting_maintenance,  pattern="^admpanel_setting_maintenance$"))
+    app.add_handler(CallbackQueryHandler(admpanel_setting_maintenance,  pattern=r"^admpanel_setting_maintenance(?:\|(?:on|off|message|toast|preview|preview_toast|reset|reset_confirm))?$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_link_testi,   pattern="^admpanel_setting_link_testi$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_link_admin,   pattern="^admpanel_setting_link_admin$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_group_name,   pattern="^admpanel_setting_group_name$"))

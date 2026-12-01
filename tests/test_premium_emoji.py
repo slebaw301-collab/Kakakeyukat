@@ -569,6 +569,7 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
 
         save = AsyncMock(side_effect=[None, True])
         with patch.object(store, 'is_maintenance', AsyncMock(return_value=False)), \
+             patch.object(store, '_get_qris_provider_mode', AsyncMock(return_value='auto')), \
              patch.object(store, 'create_transaction_qris', AsyncMock(side_effect=create_invoice)) as create, \
              patch.object(store, 'run_db', save), \
              patch.object(store, 'run_cpu', AsyncMock(side_effect=qr_image)), \

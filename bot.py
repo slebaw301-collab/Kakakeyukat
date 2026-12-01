@@ -5896,7 +5896,10 @@ async def _buat_order_baru(update, context, query, user_id, user_name, paket, or
 
     try:
         mode = await _get_qris_provider_mode()
-        trans_data, outcome = await create_transaction_qris(paket['harga'], prepare, mode=mode)
+        if mode == 'auto':
+            trans_data, outcome = await create_transaction_qris(paket['harga'], prepare)
+        else:
+            trans_data, outcome = await create_transaction_qris(paket['harga'], prepare, mode=mode)
         if perf_trace:
             perf_trace.mark("autogopay-create")
 

@@ -1,0 +1,116 @@
+name: AWS staging deployment
+on:
+  push:
+    branches: [aws-staging]
+permissions:
+  contents: read
+concurrency:
+  group: aws-staging-hyper
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+        with:
+          python-version: '3.11'
+      - name: Validate Python requirements and tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp requirements.txt "${RUNNER_TEMP}/requirements.txt"
+          sed -i -E 's/^aiohttp==[^[:space:]#]+/aiohttp==3.14.5/; s/^Pillow==[^[:space:]#]+/Pillow==13.0.0/I' "${RUNNER_TEMP}/requirements.txt"
+          python -m pip install --disable-pip-version-check -r "${RUNNER_TEMP}/requirements.txt" pytest
+          python -m pip check
+          python -m compileall -q -x '(^|/)\.git/' .
+          python -m pytest -q
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_DEFAULT_REGION: ap-southeast-1
+      AWS_MAX_ATTEMPTS: '4'
+      AWS_ROLE_ARN: arn:aws:iam::213102790230:role/Phase5GitHubStage-hyper
+      DOCUMENT: HyperStoreStage-hyper-Release
+      DOC_HASH: 660a2e090409ffb3c4f9d60168e802cfb53b47330ace3d63da6e416ebda1fcf8
+      INSTANCE: i-0eca7123d0d063f12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Send encrypted release to staging
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$GITHUB_WORKSPACE"
+          temp=$(mktemp -d)
+          trap 'rm -rf -- "$temp"' EXIT
+          git archive --format=tar "$GITHUB_SHA" | gzip -n > "$temp/source.tar.gz"
+          test "$(stat -c %s "$temp/source.tar.gz")" -le 8000000
+          cat > "$temp/recipient.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEJTCCAo2gAwIBAgIUFy2LKc8SCzimfb0xR2aZHwRtQJEwDQYJKoZIhvcNAQEL
+          BQAwIjEgMB4GA1UEAwwXaHlwZXItc3RvcmUtYXdzLXN0YWdpbmcwHhcNMjYxMjAx
+          MjI0NDAxWhcNMjcwNTMwMjI0NDAxWjAiMSAwHgYDVQQDDBdoeXBlci1zdG9yZS1h
+          d3Mtc3RhZ2luZzCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBANmEgJx/
+          oKE55rd6iujTRLKlTBGGs854+nUjk8+ETppr0wCKg5R4MKJkke6+Lc6F+vCakII2
+          Y63FH1Mq8fr9+5wJzXeFdhl/D7VsLw+uV0kpmuw5Zl9Qixmwa9VboO+fXiYatgqa
+          QLdT0+SxktYx80wbhNysLRlxQtdQmrQIP6sx3E7aQ91p3dCsYE2/24YxQCb9dYbV
+          9cpGMLMrR2Vru//loEn6Eds1xcxFsFjWOk+Jb5kPR2m66KPM2i3u3r0twuo0mucT
+          cqrVP8ACnmHWqZ+1wozzLEOsAayLGpJuo9mYJ9mht3eoEEcgFoW9n6IYfumcnVPS
+          vcRDLSvtJtAyprFj+g0M45vu7uGTMZ106YwOo9ty6VCZfQ9DjrNx3ym3iefs1KWN
+          jI/qvQHacKdM06atufPFMf7Nr0IgNwkLpFeTY2GYcjZ8kRv2+ssE0BFsgzl0DOjY
+          zKEjx7vTsfyAcK/Hy5wUagOj5n/zilH8Lf0afWiNe885qCMRE7LgxpI94wIDAQAB
+          o1MwUTAdBgNVHQ4EFgQUmWEb4C+l/iP6nU8pEhqs3Ug1hSwwHwYDVR0jBBgwFoAU
+          mWEb4C+l/iP6nU8pEhqs3Ug1hSwwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0B
+          AQsFAAOCAYEAzknEkLd6v2t7lQNTSXS2CTotGaCzjKn4xOCH/VNdT+nbjc9IptF8
+          sAqHR2am/dIysEZC2UExC+Ct7PXiVKny1wvL25MdzC5Cna/Hdptr09aBAWt4hapS
+          c8OuGM6aNOM+srl4FzUTVpnR+4g2IZDW4tgM48ackjmcxu9DM5fmwCuAuWpFTIoO
+          6bk79SSdX8YVeGZ09TtXL+zWkGLOeL65kpH3hGQT4mItBuROkwcR7XSVOvXUP9Pv
+          b8oaueOfYd6/YtxupwtEwDtaHvuibaUgpwygpc8k1P4d6YHtVjbLujJ5LtZwe9+L
+          WqID+RiCNylJ6/L2QexGrTZxStHlRIlWFwm8QRzLugM8s7uUIhkBRRkk9fE3SeLV
+          8mYPLT/uzWQjq+iCuZs+Q9gUCw5dgxEpd59TKhTJR/6wlPwkn/adsgSge3ly8EQ/
+          zmaYBYvgNV85C9usN/nat6GwGCOSJzOa8gk11hL/lz3zkOetna95oQ2dDF5/kYtI
+          UdrASMzdyoZ0
+          -----END CERTIFICATE-----
+          CERT
+          openssl cms -encrypt -binary -aes-256-gcm -in "$temp/source.tar.gz" -out "$temp/release.cms" -outform DER "$temp/recipient.pem"
+          token=$(curl -fsS --retry 2 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -er .value)
+          read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN < <(
+            aws sts assume-role-with-web-identity --role-arn "$AWS_ROLE_ARN" --role-session-name "gh-stage-$GITHUB_RUN_ID" \
+              --web-identity-token "$token" --duration-seconds 900 \
+              --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text
+          )
+          unset token
+          for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+            printf '::add-mask::%s\n' "${!var}"
+          done
+          export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          send() {
+            local id
+            jq -cn --arg op "$1" --arg ref "$GITHUB_SHA" --arg idx "$2" --arg data "$3" \
+              '{Operation:[$op],Commit:[$ref],Number:[$idx],Payload:[$data]}' > "$temp/input"
+            id=$(aws ssm send-command --instance-ids "$INSTANCE" --document-name "$DOCUMENT" \
+              --document-version 1 --document-hash "$DOC_HASH" --document-hash-type Sha256 \
+              --parameters "file://$temp/input" --query Command.CommandId --output text)
+            aws ssm wait command-executed --command-id "$id" --instance-id "$INSTANCE"
+          }
+          split -b 8250 -d -a 4 "$temp/release.cms" "$temp/part."
+          n=0
+          for part in "$temp"/part.*; do
+            send put "${part##*.}" "$(base64 -w0 "$part")"
+            n=$((n+1))
+          done
+          send deploy "$(printf '%04d' "$n")" "$(sha256sum "$temp/release.cms" | cut -d' ' -f1)"
+          echo "Staging deploy succeeded for $GITHUB_SHA"

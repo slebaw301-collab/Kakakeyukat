@@ -1427,6 +1427,13 @@ _gateway_status_circuits = _new_gateway_circuits(recovery_successes=1)
 _gateway_observations = {}
 _gateway_notices = {}
 _GATEWAY_LABELS = {'gopay': 'GoPay', 'shopeepay': 'ShopeePay'}
+_QRIS_PROVIDER_KEY = 'qris_provider_mode'
+_QRIS_PROVIDER_MODES = {'auto': 'Otomatis', 'gopay': 'GoPay saja', 'shopeepay': 'ShopeePay saja'}
+
+
+async def _get_qris_provider_mode():
+    mode = await get_setting(_QRIS_PROVIDER_KEY, 'auto')
+    return mode if mode in _QRIS_PROVIDER_MODES else 'auto'
 _GATEWAY_CREATE_PATHS = {'gopay': '/qris/generate', 'shopeepay': '/shopeepay/qris/create'}
 
 
@@ -1461,8 +1468,6 @@ def _finish_gateway_create(provider, circuit, lease, healthy):
             _gateway_notice('both-unavailable', "Seluruh gateway pembayaran tidak tersedia.")
     if degraded and not circuit.degraded:
         text = f"{label} kembali normal."
-        if provider == 'gopay':
-            text += " Prioritas pembayaran kembali ke GoPay."
         _gateway_notice(f'{provider}-recovered', text)
 
 
@@ -1706,8 +1711,17 @@ async def _autogopay_get_shopeepay_status(order_sn, fallback_amount=0):
     return await _query_gateway_status('shopeepay', _fetch_shopeepay_status, order_sn, fallback_amount)
 
 
-async def create_transaction_qris(amount, prepare):
-    """Try another gateway only when the primary did not accept this order."""
+async def create_transaction_qris(amount, prepare, *, mode='auto'):
+    """Use the selected provider; preserve safe legacy failover in auto mode."""
+    if mode in _GATEWAY_LABELS:
+        invoice, outcome = await _create_gateway_qr(mode, amount, prepare)
+        if outcome in {'definitive', 'circuit'}:
+            _gateway_notice(f'{mode}-manual-unavailable',
+                            f"{_GATEWAY_LABELS[mode]} tidak tersedia (mode manual).")
+            return None, 'unavailable'
+        return invoice, outcome
+    if mode != 'auto':
+        raise ValueError("Invalid QRIS provider mode")
     invoice, outcome = await _create_gateway_qr('gopay', amount, prepare)
     if outcome not in {'definitive', 'circuit'}:
         return invoice, outcome
@@ -5881,7 +5895,11 @@ async def _buat_order_baru(update, context, query, user_id, user_name, paket, or
         return None
 
     try:
-        trans_data, outcome = await create_transaction_qris(paket['harga'], prepare)
+        mode = await _get_qris_provider_mode()
+        if mode == 'auto':
+            trans_data, outcome = await create_transaction_qris(paket['harga'], prepare)
+        else:
+            trans_data, outcome = await create_transaction_qris(paket['harga'], prepare, mode=mode)
         if perf_trace:
             perf_trace.mark("autogopay-create")
 
@@ -11398,9 +11416,76 @@ async def admpanel_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardButton("🔗 Link Tombol Grup", callback_data="admpanel_setting_group_link"),
         ],
         [InlineKeyboardButton("📦 Pengaturan Katalog", callback_data="admpanel_catalog")],
+        [InlineKeyboardButton("💳 Provider QRIS", callback_data="admpanel_qris")],
         [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_back")],
     ])
     await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def _qris_provider_panel():
+    mode = await _get_qris_provider_mode()
+    auto_detail = ("GoPay utama, fallback ShopeePay jika aman" if SHOPEEPAY_FALLBACK_ENABLED
+                   else "GoPay utama, fallback nonaktif")
+    status = []
+    for provider, label in _GATEWAY_LABELS.items():
+        observation = _gateway_observations.get(label)
+        if _gateway_create_circuits[provider].degraded:
+            state = "Terganggu (circuit breaker)"
+        elif observation:
+            state = "Respons terakhir baik" if observation[0] else "Respons terakhir gagal"
+            state += f" — {observation[1].strftime('%H:%M %d/%m/%Y')} WIB"
+        else:
+            state = "Belum ada observasi"
+        status.append(f"{label}: {state}")
+    text = (
+        "<b>💳 PENGATURAN PROVIDER QRIS</b>\n"
+        "========================\n\n"
+        "Payment Gateway: <b>AutoGoPay</b>\n"
+        f"Mode aktif: <b>{_QRIS_PROVIDER_MODES[mode]}</b>\n\n"
+        f"Otomatis: {auto_detail}.\n"
+        "Mode manual hanya menggunakan provider yang dipilih.\n"
+        "Perubahan berlaku untuk invoice baru; transaksi lama tetap diproses.\n\n"
+        "<b>Status lokal terakhir (bukan tes koneksi)</b>\n" + "\n".join(status)
+    )
+    keyboard = [
+        [InlineKeyboardButton(("✅ " if mode == choice else "") + label,
+                              callback_data=f"admpanel_qris|{choice}")]
+        for choice, label in _QRIS_PROVIDER_MODES.items()
+    ]
+    keyboard.extend([
+        [InlineKeyboardButton("🔄 Refresh Status", callback_data="admpanel_qris")],
+        [InlineKeyboardButton("⬅️ Kembali", callback_data="admpanel_setting")],
+    ])
+    return text, InlineKeyboardMarkup(keyboard)
+
+
+@admin_callback
+@emoji_surface('admin_settings')
+async def admpanel_qris(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    _, _, choice = query.data.partition('|')
+    if choice and choice not in _QRIS_PROVIDER_MODES:
+        await query.answer("Pilihan provider tidak valid.", show_alert=True)
+        return
+    clear_user_state(context)
+    if choice:
+        try:
+            await set_setting(_QRIS_PROVIDER_KEY, choice)
+        except Exception as exc:
+            logger.error("[PAYMENT] Gagal menyimpan mode QRIS (%s)", type(exc).__name__)
+            await query.answer("Gagal menyimpan pengaturan. Coba lagi.", show_alert=True)
+            return
+        logger.info("[PAYMENT] QRIS mode changed to %s by admin %s",
+                    choice, update.effective_user.id)
+        await query.answer("Mode provider tersimpan.")
+    else:
+        await query.answer()
+    text, markup = await _qris_provider_panel()
+    try:
+        await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+    except telegram.error.BadRequest as exc:
+        if 'message is not modified' not in str(exc).lower():
+            raise
 
 
 async def _catalog_settings_panel():
@@ -12218,6 +12303,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admpanel_custom_emoji, pattern=r"^cem(?:\|[a-z0-9_|-]+)?$"))
     app.add_handler(CallbackQueryHandler(admpanel_emoji, pattern=r"^admpanel_emoji(?:\|(on|off|preview))?$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting,              pattern="^admpanel_setting$"))
+    app.add_handler(CallbackQueryHandler(admpanel_qris, pattern=r"^admpanel_qris(?:\|(?:auto|gopay|shopeepay))?$"))
     app.add_handler(CallbackQueryHandler(admpanel_catalog,
                                         pattern=r"^admpanel_catalog(?:\|(?:mode(?:\|all|\|pagination)?|layout(?:\|[12])?|size))?$"))
     app.add_handler(CallbackQueryHandler(admpanel_setting_channel_set,  pattern="^admpanel_setting_channel_set$"))

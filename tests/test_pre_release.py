@@ -120,7 +120,8 @@ class PreReleaseDatabaseTests(unittest.IsolatedAsyncioTestCase):
                 setting_rows = self.execute("SELECT * FROM settings ORDER BY key")
                 marker = {'key': store.user_registry.MIGRATION_KEY, 'value': '1'}
                 self.assertIn(marker, setting_rows)
-                self.assertEqual([row for row in setting_rows if row != marker], old_settings)
+                self.assertEqual([row for row in setting_rows if row != marker],
+                                 [row for row in old_settings if row != marker])
                 self.assertEqual(self.execute("SELECT * FROM admins"),old_admins)
                 rows=self.execute("SELECT order_id,delivery_status,sent_link,payment_verified_at FROM orders ORDER BY id")
                 self.assertEqual([row["delivery_status"] for row in rows],["sent","uncertain","not_sent"])

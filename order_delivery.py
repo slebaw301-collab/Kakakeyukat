@@ -16,10 +16,24 @@ WHERE status='completed' AND (delivery_status='pending' OR sent_link='pending')
 GRANTED = "(COALESCE(delivery_status, '')='sent' OR COALESCE(sent_link, '') NOT IN ('', 'pending'))"
 
 
+def reconcile_invoice(cursor, order_id, transaction_id, state, provider_status):
+    if state not in {'expired', 'cancelled', 'payment_review'}:
+        raise ValueError("Invalid payment reconciliation transition")
+    cursor.execute(
+        """UPDATE orders SET status=%s, provider_status=COALESCE(%s, provider_status)
+           WHERE order_id=%s AND provider_transaction_id IS NOT DISTINCT FROM %s
+             AND payment_verified_at IS NULL
+             AND status IN ('waiting','payment_review') AND status<>%s
+           RETURNING *""",
+        (state, provider_status, order_id, transaction_id, state),
+    )
+    return cursor.fetchone()
+
+
 def settle(cursor, order_id, amount, provider_status):
     cursor.execute(
         """UPDATE orders SET payment_verified_at=NOW(), provider_status=%s,
-                  status=CASE WHEN status IN ('waiting','pending','expired') THEN 'completed' ELSE status END
+                  status=CASE WHEN status IN ('waiting','pending','expired','payment_review') THEN 'completed' ELSE status END
            WHERE order_id=%s AND harga_dibayar=%s AND harga_dibayar>0
              AND provider_transaction_id IS NOT NULL AND payment_verified_at IS NULL
              AND status<>'completed'

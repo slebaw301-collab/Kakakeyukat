@@ -360,8 +360,17 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             )
             lookup.assert_awaited_once()
             buyer.send_message.assert_awaited_once()
-            self.assertIn("SESI PEMBAYARAN BERAKHIR", buyer.send_message.call_args.kwargs["text"])
-            self.assertIn("Invoice baru ditahan", buyer.send_message.call_args.kwargs["text"])
+            notice = buyer.send_message.call_args.kwargs
+            self.assertEqual(notice["parse_mode"], "HTML")
+            self.assertEqual(notice["text"], (
+                "⏰ <b>SESI PEMBAYARAN BERAKHIR</b>\n"
+                "━━━━━━━━━━━━━━━━━━━━\n\n"
+                "Waktu pembayaran telah habis.\n\n"
+                "Silakan tunggu sebentar sebelum membuat pesanan baru.\n\n"
+                "Jika saldo sudah terpotong, segera hubungi admin.\n\n"
+                "Ketik /start untuk kembali ke menu utama."
+            ))
+            self.assertIn("Invoice baru ditahan", store._unresolved_invoice_text(order_id, "payment_review"))
             self.assertIn("PEMBAYARAN DIREKONSILIASI", notify.call_args.args[1])
             review = await store.get_order_by_id(order_id)
             self.assertEqual((review["status"], review["admin_msg_id"]), ("payment_review", 616))

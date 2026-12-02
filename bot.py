@@ -313,7 +313,7 @@ TOKEN = os.environ.get("BOT_TOKEN")
 _ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 APP_ENV = os.environ.get("APP_ENV") or os.environ.get("ENV") or "development"
-BOT_RELEASE = "2026-12-03-payment-deadline-notice"
+BOT_RELEASE = "2026-12-03-payment-notice-copy"
 _PROCESS_STARTED = _time.monotonic()
 _PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 
@@ -6482,7 +6482,14 @@ async def _notify_payment_reconciliation(bot, order, paket, *, notify_buyer=True
     if notify_buyer:
         await _safe_delete_chat_message(bot, user_id, order.get('buyer_msg_id'), "QRIS kedaluwarsa")
     if status == 'payment_review':
-        buyer_text = _unresolved_invoice_text(order_id, status)
+        buyer_text = (
+            "⏰ <b>SESI PEMBAYARAN BERAKHIR</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n\n"
+            "Waktu pembayaran telah habis.\n\n"
+            "Silakan tunggu sebentar sebelum membuat pesanan baru.\n\n"
+            "Jika saldo sudah terpotong, segera hubungi admin.\n\n"
+            "Ketik /start untuk kembali ke menu utama."
+        )
         title, extra = "⏳ <b>PEMBAYARAN DIREKONSILIASI</b>", "Status final dari gateway belum tersedia."
     else:
         expired = status == 'expired'
@@ -6505,7 +6512,7 @@ async def _notify_payment_reconciliation(bot, order, paket, *, notify_buyer=True
             if not row or row['status'] != status:
                 return
             await bot.send_message(chat_id=user_id, text=buyer_text,
-                                   parse_mode=None if status == 'payment_review' else "HTML",
+                                   parse_mode="HTML",
                                    **_telegram_background_options(bot))
         except telegram.error.TelegramError as error:
             logger.info("[PAYMENT] Notifikasi buyer tidak terkirim (%s)", type(error).__name__)

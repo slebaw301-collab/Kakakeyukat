@@ -320,14 +320,64 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             await store._restore_waiting_payments(None)
         self.assertEqual(start.call_args.kwargs["order_id"], order_id)
         self.assertEqual(start.call_args.kwargs["amount"], 5000)
-        paid = {"internal": True, "amount": 5000, "status": "completed", "provider_status": "settlement"}
+        self.execute("UPDATE orders SET payment_expires_at=NOW() - INTERVAL '1 minute'")
+        paid = {"amount": 5000, "status": "completed", "provider_status": "settlement"}
         with patch.object(store, "_autogopay_get_status", AsyncMock(side_effect=[None, paid])) as lookup, \
-             patch.object(store.asyncio, "sleep", AsyncMock()), \
              patch.object(store, "cancel_transaction", AsyncMock()) as cancel:
             await store._payment_poll_loop(None, order_id, "test", 20, "Buyer Uji", 5000, 0)
+            self.assertEqual(lookup.await_count, 1)
+            [restored] = await store._overdue_payment_batch(0)
+            self.assertEqual(restored["status"], "payment_review")
+            self.assertIsNone(restored["payment_verified_at"])
+            with patch.object(store, "_start_payment_task") as fresh_poll:
+                await store._restore_waiting_payments(None)
+                fresh_poll.assert_not_called()
+            await store._check_provider_order(None, restored, deadline_reached=True)
         self.assertEqual(lookup.await_count, 2)
         cancel.assert_not_awaited()
         self.assertEqual((await store.get_order_by_id(order_id))["status"], "completed")
+        self.assertEqual(await store._overdue_payment_batch(0), [])
+
+    async def test_expiry_uses_bound_provider_evidence_and_late_settlement_is_once(self):
+        order_id = self.seed()
+        order = await store.get_order_by_id(order_id)
+        expired = {"status": "expired", "provider_status": "expired"}
+        buyer = NS(send_message=AsyncMock(), delete_message=AsyncMock(), rate_limiter=None)
+        with patch.object(store, "_autogopay_get_status", AsyncMock(return_value=expired)), \
+             patch.object(store, "kirim_notif", AsyncMock(return_value=616)) as notify, \
+             patch.object(store, "cancel_transaction", AsyncMock()) as cancel:
+            await store._check_provider_order(buyer, order, deadline_reached=True)
+            await store._check_provider_order(buyer, order, deadline_reached=True)
+        buyer.send_message.assert_awaited_once()
+        notify.assert_awaited_once()
+        cancel.assert_not_awaited()
+        row = await store.get_order_by_id(order_id)
+        self.assertEqual((row["status"], row["admin_msg_id"], row["payment_verified_at"]),
+                         ("expired", 616, None))
+        attempts = await asyncio.gather(
+            *(store._apply_payment_evidence({"order_id": order_id}, 5000, "settlement", bot=None)
+              for _ in range(2))
+        )
+        self.assertEqual(attempts.count(True), 1)
+        self.assertEqual((await store.get_order_by_id(order_id))["status"], "completed")
+
+    async def test_missing_identifier_and_not_found_remain_unverified(self):
+        order_id = self.seed()
+        self.execute("UPDATE orders SET payment_expires_at=NOW() - INTERVAL '1 minute'")
+        original = await store.get_order_by_id(order_id)
+        missing = {"status": "not_found", "provider_status": "not_found"}
+        with patch.object(store, "_autogopay_get_status", AsyncMock(return_value=missing)):
+            await store._check_provider_order(None, original, deadline_reached=True)
+        [queued] = await store._overdue_payment_batch(0)
+        self.assertEqual((queued["status"], queued["provider_status"], queued["payment_verified_at"]),
+                         ("payment_review", "not_found", None))
+        self.execute("UPDATE orders SET provider_transaction_id=NULL")
+        [queued] = await store._overdue_payment_batch(0)
+        with patch.object(store, "_autogopay_get_status", AsyncMock()) as lookup:
+            await store._check_provider_order(None, queued, deadline_reached=True)
+            lookup.assert_not_awaited()
+        self.assertEqual((await store.get_order_by_id(order_id))["status"], "payment_review")
+        self.assertEqual((await store.get_start_snapshot(20))["unresolved_order_id"], order_id)
 
     async def test_backup_manager_records_document_success_and_rejection(self):
         from telegram.error import BadRequest
@@ -491,11 +541,14 @@ class AdminSurfaceTests(unittest.IsolatedAsyncioTestCase):
         bot = NS(get_me=AsyncMock(return_value=object()))
         with patch.object(store, "_health_snapshot", None), \
              patch.object(store, "_probe_database", AsyncMock(return_value=True)) as database, \
+             patch.object(store, "_overdue_payment_batch", AsyncMock(return_value=3)), \
+             patch.object(store, "_probe_gateway_connection", AsyncMock()), \
              patch.object(store, "_account_monitor", None), patch.object(store, "_gateway_observations", {}):
             results = await asyncio.gather(*(store._health_snapshot_text(bot, running=True) for _ in range(3)))
         self.assertEqual(len(set(results)), 1)
         bot.get_me.assert_awaited_once()
         database.assert_awaited_once()
         self.assertIn("Database · Normal", results[0])
-        self.assertIn("Account Monitor · Tidak Tersedia", results[0])
-        self.assertIn("GoPay · Belum Diperiksa", results[0])
+        self.assertNotIn("Account Monitor", results[0])
+        self.assertIn("GoPay · Cek transaksi · Belum Diperiksa", results[0])
+        self.assertIn("Lewat batas, belum direkonsiliasi · 3", results[0])

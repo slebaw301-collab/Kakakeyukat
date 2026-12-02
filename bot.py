@@ -43,6 +43,7 @@ from contextlib import contextmanager, AsyncExitStack
 import telegram.error
 import database_backup
 import order_delivery
+import payment_status
 import user_registry
 from gateway_health import GatewayCircuit
 from monitor_mini_auth import AUTH_PATH, create_authorizer
@@ -312,7 +313,7 @@ TOKEN = os.environ.get("BOT_TOKEN")
 _ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 APP_ENV = os.environ.get("APP_ENV") or os.environ.get("ENV") or "development"
-BOT_RELEASE = "2026-11-30-hyper-store-pre-release"
+BOT_RELEASE = "2026-12-03-payment-reconciliation"
 _PROCESS_STARTED = _time.monotonic()
 _PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 
@@ -1014,7 +1015,10 @@ if BaseRateLimiter is not None:
                                     self._background_sent.append(now_mono)
                             if group_id is not None:
                                 self._groups.setdefault(group_id, deque()).append(now_mono)
-                            _record_latency('telegram-limiter-wait', now_mono - started)
+                            wait = now_mono - started
+                            _record_latency('telegram-limiter-wait', wait)
+                            traffic = 'ack' if priority == 0 else 'background' if background else 'buyer'
+                            _record_latency('telegram-limiter-wait:' + traffic, wait)
                             return
                         delays = [self._delay(item, now_mono) for item in self._waiting.values()]
                         positive = [d for d in delays if d > 0]
@@ -1426,6 +1430,7 @@ _gateway_create_circuits = _new_gateway_circuits()
 _gateway_status_circuits = _new_gateway_circuits(recovery_successes=1)
 _gateway_observations = {}
 _gateway_notices = {}
+_gateway_status_log_at = {}
 _GATEWAY_LABELS = {'gopay': 'GoPay', 'shopeepay': 'ShopeePay'}
 _QRIS_PROVIDER_KEY = 'qris_provider_mode'
 _QRIS_PROVIDER_MODES = {'auto': 'Otomatis', 'gopay': 'GoPay saja', 'shopeepay': 'ShopeePay saja'}
@@ -1459,7 +1464,7 @@ def _gateway_notice(key, text):
 def _finish_gateway_create(provider, circuit, lease, healthy):
     degraded = circuit.degraded
     if healthy is not None and lease == circuit.generation:
-        _record_gateway_observation(_GATEWAY_LABELS[provider], healthy)
+        _record_gateway_observation(_GATEWAY_LABELS[provider] + ' · Buat QR', healthy)
     circuit.finish(lease, healthy, _time.monotonic())
     label = _GATEWAY_LABELS[provider]
     if circuit.degraded and not degraded:
@@ -1552,101 +1557,68 @@ class _GatewayStatusUnavailable(Exception):
     pass
 
 
-async def _fetch_shopeepay_status(order_sn: str, fallback_amount: int = 0):
-    """Cek status QR ShopeePay berdasarkan order_sn."""
-    if not AUTOGOPAY_API_KEY or not order_sn:
-        return None
+async def _fetch_gateway_status(provider, transaction_id, fallback_amount):
     started = _time.monotonic()
+    shopee = provider == 'shopeepay'
+    label = 'shopeepay-status' if shopee else 'autogopay-status'
     try:
         session = await get_http_session()
-        async with session.get(
-            f"{AUTOGOPAY_BASE_URL}/shopeepay/qris/status",
-            params={"order_sn": str(order_sn)},
-            headers=_autogopay_headers(),
-            timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            allow_redirects=False,
-        ) as response:
-            result = await _read_json_response(response)
-            if response.status == 429 or response.status >= 500 or result.get('_invalid_json'):
-                raise _GatewayStatusUnavailable
-            if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                logger.warning("[SHOPEEPAY] Gagal cek status HTTP %s", response.status)
-                return None
-            data = _extract_autogopay_data(result)
-            if data.get("order_sn") is not None and str(data["order_sn"]) != str(order_sn):
-                logger.error("[SHOPEEPAY] ID status tidak cocok; respons ditolak.")
-                return None
-            normalized = _normalize_shopeepay_transaction(data, fallback_amount)
-            if normalized["status"] == "completed" and (
-                _payment_amount(data.get("amount")) != _safe_int(fallback_amount)
-                or _safe_int(fallback_amount) <= 0
-            ):
-                logger.error("[SHOPEEPAY] Nominal status tidak cocok; respons ditolak.")
-                return None
-            normalized["provider_transaction_id"] = (
-                normalized.get("provider_transaction_id") or str(order_sn)
-            )
-            return normalized
-    except _GatewayStatusUnavailable:
-        raise
-    except asyncio.TimeoutError:
-        logger.warning(f"[SHOPEEPAY] Timeout cek status {order_sn}")
-    except aiohttp.ClientError as e:
-        logger.warning(f"[SHOPEEPAY] Gangguan koneksi cek status {order_sn}: {e}")
-    except Exception as e:
-        logger.error(f"[SHOPEEPAY] Error cek status {order_sn}: {e}", exc_info=True)
-    finally:
-        _record_latency("shopeepay-status", _time.monotonic() - started)
-    raise _GatewayStatusUnavailable
-
-
-async def _fetch_gopay_status(transaction_id: str, fallback_amount: int = 0):
-    if not AUTOGOPAY_API_KEY or not transaction_id:
-        return None
-    started = _time.monotonic()
-    try:
-        session = await get_http_session()
-        async with session.post(
-            f"{AUTOGOPAY_BASE_URL}/qris/status",
-            json={"transaction_id": transaction_id},
-            headers=_autogopay_headers(),
-            timeout=AUTOGOPAY_HTTP_TIMEOUT,
-            allow_redirects=False,
-        ) as response:
-            result = await _read_json_response(response)
-            if response.status == 429 or response.status >= 500 or result.get('_invalid_json'):
-                raise _GatewayStatusUnavailable
-            if response.status < 200 or response.status >= 300 or result.get("success") is False:
-                logger.warning("[AUTOGOPAY] Gagal cek status HTTP %s", response.status)
-                return None
-            data = _extract_autogopay_data(result)
-            response_id = data.get("transaction_id") or data.get("id")
+        request = (
+            session.get(f"{AUTOGOPAY_BASE_URL}/shopeepay/qris/status",
+                        params={"order_sn": str(transaction_id)}, headers=_autogopay_headers(),
+                        timeout=AUTOGOPAY_HTTP_TIMEOUT, allow_redirects=False)
+            if shopee else
+            session.post(f"{AUTOGOPAY_BASE_URL}/qris/status",
+                         json={"transaction_id": transaction_id}, headers=_autogopay_headers(),
+                         timeout=AUTOGOPAY_HTTP_TIMEOUT, allow_redirects=False)
+        )
+        async with request as response:
+            reply = await _read_json_response(response)
+            data = _extract_autogopay_data(reply)
+            state, reason = payment_status.classify_status(response.status, reply, data, provider)
+            response_id = data.get("order_sn" if shopee else "transaction_id") or data.get("id")
             if response_id is not None and str(response_id) != str(transaction_id):
-                logger.error("[AUTOGOPAY] ID status tidak cocok; respons ditolak.")
-                return None
-            normalized = _normalize_autogopay_transaction(data, fallback_amount)
-            # The status docs do not require an amount field. Preserve the
-            # authenticated transaction lookup contract when it is absent;
-            # an explicit amount must still match the persisted invoice.
-            if normalized["status"] == "completed" and (
-                _safe_int(fallback_amount) <= 0 or
-                ("amount" in data and _payment_amount(data.get("amount")) != _safe_int(fallback_amount))
+                reason, state = 'identifier_mismatch', None
+            # Negative terminal evidence must be tied to the queried invoice,
+            # as must any settlement that would deliver an entitlement.
+            if state in payment_status.TERMINAL_UNPAID | {'completed'} and response_id is None:
+                reason, state = 'identifier_missing', None
+            if state == 'completed' and (
+                _safe_int(fallback_amount) <= 0
+                or ((shopee or "amount" in data)
+                    and _payment_amount(data.get("amount")) != _safe_int(fallback_amount))
             ):
-                logger.error("[AUTOGOPAY] Nominal status tidak cocok; respons ditolak.")
-                return None
-            normalized["provider_transaction_id"] = normalized.get("provider_transaction_id") or transaction_id
+                reason, state = 'amount_mismatch', None
+            if state is None:
+                _log_gateway_status_problem(provider, reason, response.status)
+                raise _GatewayStatusUnavailable
+            normalize = _normalize_shopeepay_transaction if shopee else _normalize_autogopay_transaction
+            normalized = normalize(data, fallback_amount)
+            normalized.update(status=state, provider_transaction_id=str(transaction_id))
+            if state != 'waiting':
+                normalized['provider_status'] = state
             return normalized
-    except _GatewayStatusUnavailable:
-        raise
-    except asyncio.TimeoutError:
-        logger.warning(f"[AUTOGOPAY] Timeout cek status transaksi {transaction_id}")
-    except aiohttp.ClientError as e:
-        logger.warning(f"[AUTOGOPAY] Gangguan koneksi cek status {transaction_id}: {e}")
-    except Exception as e:
-        logger.error(f"[AUTOGOPAY] Error cek status {transaction_id}: {e}", exc_info=True)
+    except (asyncio.TimeoutError, aiohttp.ClientError) as error:
+        _log_gateway_status_problem(provider, type(error).__name__)
+        raise _GatewayStatusUnavailable from error
     finally:
-        _record_latency("autogopay-status", _time.monotonic() - started)
-    raise _GatewayStatusUnavailable
+        _record_latency(label, _time.monotonic() - started)
+
+
+def _log_gateway_status_problem(provider, reason, http=None):
+    key = (provider, reason, http)
+    now = _time.monotonic()
+    if now - _gateway_status_log_at.get(key, float('-inf')) >= 60:
+        _gateway_status_log_at[key] = now
+        logger.warning("[PAYMENT STATUS] %s · %s · HTTP %s", provider, reason, http or '-')
+
+
+async def _fetch_shopeepay_status(order_sn, fallback_amount=0):
+    return await _fetch_gateway_status('shopeepay', order_sn, fallback_amount)
+
+
+async def _fetch_gopay_status(transaction_id, fallback_amount=0):
+    return await _fetch_gateway_status('gopay', transaction_id, fallback_amount)
 
 
 async def _autogopay_cancel_transaction(transaction_id: str):
@@ -1694,12 +1666,14 @@ async def _query_gateway_status(provider, fetch, transaction_id, amount):
         healthy = None
         try:
             result = await fetch(transaction_id, amount)
-            healthy = True
+            healthy = result is not None
             return result
         except _GatewayStatusUnavailable:
             healthy = False
             return None
         finally:
+            if healthy is not None and lease == circuit.generation:
+                _record_gateway_observation(_GATEWAY_LABELS[provider] + ' · Cek transaksi', healthy)
             circuit.finish(lease, healthy, _time.monotonic())
 
 
@@ -2631,7 +2605,8 @@ SELECT
         WHEN o.id IS NULL THEN NULL
         ELSE row_to_json(o)::text
     END AS active_json,
-    held.order_id AS unresolved_order_id
+    held.order_id AS unresolved_order_id,
+    held.status AS unresolved_order_status
 FROM (SELECT 1) AS seed
 LEFT JOIN LATERAL (
     SELECT expires_at FROM cooldowns WHERE user_id = $1 LIMIT 1
@@ -2641,7 +2616,8 @@ LEFT JOIN LATERAL (
     ORDER BY id DESC LIMIT 1
 ) o ON TRUE
 LEFT JOIN LATERAL (
-    SELECT order_id FROM orders WHERE user_id = $1 AND status = 'invoice_unresolved'
+    SELECT order_id, status FROM orders WHERE user_id = $1
+      AND status IN ('invoice_unresolved', 'payment_review')
     LIMIT 1
 ) held ON TRUE
 """
@@ -2669,6 +2645,7 @@ def _decode_start_snapshot(row):
         "cooldown_expires_at": row.get("cooldown_expires_at"),
         "active": active,
         "unresolved_order_id": row.get("unresolved_order_id"),
+        "unresolved_order_status": row.get("unresolved_order_status"),
     }
 
 
@@ -3429,7 +3406,7 @@ def _reserve_invoice_sync(user_id, user_name, paket_id, order_id, amount, change
         cursor.execute(
             """WITH active AS (
                    SELECT order_id, status FROM orders
-                   WHERE user_id=%s AND status IN ('waiting','pending','invoice_unresolved')
+                   WHERE user_id=%s AND status IN ('waiting','pending','invoice_unresolved','payment_review')
                    ORDER BY id DESC LIMIT 1
                ), reservation AS (
                    INSERT INTO orders (user_id, user_name, paket_id, order_id, status, waktu,
@@ -3479,7 +3456,13 @@ def _finish_invoice_creation_sync(order_id, provider, invoice=None, expiry=None)
         return dict(row) if row else None
 
 
-def _unresolved_invoice_text(order_id):
+def _unresolved_invoice_text(order_id, status=None):
+    if status == 'payment_review':
+        return (
+            "⏳ Waktu pembayaran sudah berakhir. Status pembayaran masih diverifikasi.\n"
+            f"Order ID: {order_id}\n"
+            "Jangan bayar QR lama atau membuat pembayaran ulang. Hubungi admin jika dana sudah terpotong."
+        )
     return (
         "⏳ Status pembuatan invoice belum pasti. Pesanan ini sedang menunggu pengecekan.\n"
         f"Order ID: {order_id}\n"
@@ -4418,6 +4401,7 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         'expired': '⏰ ORDER EXPIRED',
         'rejected': '🚫 ORDER REJECTED',
         'invoice_unresolved': '⚠️ PEMBUATAN INVOICE BELUM TERKONFIRMASI',
+        'payment_review': '⏳ PEMBAYARAN DALAM REKONSILIASI',
         'invoice_failed': '❌ PEMBUATAN INVOICE GAGAL',
     }
     DELIVERY_LABEL = {
@@ -4445,10 +4429,10 @@ async def build_order_detail_text(order: dict, paket: dict) -> str:
         f"🕒 Waktu   : {_compact_waktu(order.get('waktu', '-'))}"
     )
 
-    if order.get('status') == _INVOICE_UNRESOLVED:
+    if order.get('status') in {_INVOICE_UNRESOLVED, 'payment_review'}:
         text += (
             f"\n💳 Gateway: {esc(order.get('payment_provider') or '—')}\n"
-            "Pembuatan ulang tertahan. Rekonsiliasi dengan bukti dari gateway sebelum membuka pesanan."
+            "Invoice baru ditahan sampai status pembayaran terverifikasi."
         )
     if order.get('delivery_error'):
         text += f"\n📝 {esc(order['delivery_error'][:300])}"
@@ -5143,52 +5127,32 @@ async def _configure_bot_commands(bot):
     )
 
 
+def _payment_deadline(order):
+    deadline = parse_provider_datetime(order.get('payment_expires_at'))
+    if deadline is not None:
+        return deadline
+    created = parse_provider_datetime(order.get('created_at'))
+    if created is not None:
+        return created + timedelta(seconds=AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS)
+    return None
+
+
 async def _restore_waiting_payments(bot):
     delay = 5
     while True:
         try:
             waiting_orders = await get_all_waiting(force=True)
-            all_products = await get_all_products()
             break
         except (psycopg2.Error, psycopg2.pool.PoolError):
             logger.warning("[PAYMENT] Pemulihan monitoring menunggu database")
             await asyncio.sleep(delay)
             delay = min(60, delay * 2)
-    products_by_id = {p['paket_id']: p for p in all_products}
-    if waiting_orders:
-        logger.info(f"[POST_INIT] Menemukan {len(waiting_orders)} order aktif, memulihkan monitoring pembayaran...")
-        for order in waiting_orders:
-            paket = products_by_id.get(order['paket_id'])
-            recovery_amount = order.get('harga_dibayar') or (paket or {}).get('harga', 0)
-            fallback_timeout = AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS
-            expiry_dt = parse_provider_datetime(order.get('payment_expires_at'))
-            if expiry_dt is not None:
-                recovery_timeout = max(1, int((expiry_dt - now_wib()).total_seconds()))
-            elif order.get('created_at'):
-                try:
-                    created_at = order['created_at']
-                    if isinstance(created_at, str):
-                        created_at = parse_provider_datetime(created_at)
-                    if created_at.tzinfo is None:
-                        created_at = created_at.replace(tzinfo=timezone.utc)
-                    elapsed = int((now_wib() - created_at.astimezone(WIB)).total_seconds())
-                    recovery_timeout = max(1, fallback_timeout - elapsed)
-                except Exception as e:
-                    logger.debug(f"Gagal menghitung selisih durasi order untuk recovery: {e}")
-                    recovery_timeout = 60
-            else:
-                recovery_timeout = 60
-            _start_payment_task(
-                bot,
-                order_id=order['order_id'],
-                paket_id=order['paket_id'],
-                user_id=order['user_id'],
-                user_name=order.get('user_name', 'User'),
-                amount=recovery_amount,
-                timeout_seconds=recovery_timeout,
-                paket=paket,
-            )
-            logger.debug(f"[POST_INIT] Monitoring dipulihkan: {order['order_id']}")
+    for order in waiting_orders:
+        deadline = _payment_deadline(order)
+        if deadline is None or deadline <= now_wib():
+            continue  # The bounded reconciliation worker owns overdue invoices.
+        await _ensure_payment_task_for_order(bot, order, None, order.get('user_name') or 'User')
+
 
 
 def _migrate_emoji_settings_sync():
@@ -5295,6 +5259,7 @@ async def post_init(application: Application):
     spawn_background(_buyer_reminder_loop(_current_bot), name="buyer-reminder-loop")
     spawn_background(_cleanup_cooldowns_loop(), name="cooldown-cleanup-loop")
     spawn_background(_delivery_recovery_loop(application.bot), name="delivery-recovery")
+    spawn_background(_payment_reconciliation_loop(application.bot), name="payment-reconciliation")
     spawn_background(_event_loop_lag_monitor(), name="event-loop-lag-monitor")
     spawn_background(_latency_reporter_loop(), name="latency-reporter-loop")
     spawn_background(_start_webhook_server(), name="webhook-server")
@@ -5370,19 +5335,6 @@ async def post_shutdown(application: Application):
 
 # =================== USER HANDLERS ===================
 
-async def _refresh_active_order_status(bot, active: dict, paket: dict, user_name: str):
-    try:
-        amount = active.get("harga_dibayar") or paket.get("harga", 0)
-        trans = await get_transaction_detail(active["order_id"], amount)
-        if not trans or trans.get("status") != "completed":
-            return
-        await _handle_payment_success(bot, active["order_id"], active["paket_id"],
-                                      active["user_id"], user_name, amount, trans, paket=paket)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning("[PAYMENT REFRESH] Gagal refresh order %s: %s", active.get('order_id'), type(exc).__name__)
-
 async def _start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, trace=None):
     user_id = update.effective_user.id
 
@@ -5411,7 +5363,7 @@ async def _start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, tra
         await _send_single_cooldown_notice(update, context, user_id, sisa)
         return
     if not active and (unresolved := snapshot.get('unresolved_order_id')):
-        await update.message.reply_text(_unresolved_invoice_text(unresolved), parse_mode=None)
+        await update.message.reply_text(_unresolved_invoice_text(unresolved, snapshot.get('unresolved_order_status')), parse_mode=None)
         return
     if active:
         paket = await get_product(active["paket_id"])
@@ -5424,17 +5376,6 @@ async def _start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, tra
             paket,
             active.get('user_name', update.effective_user.full_name)
         )
-        # Membantu kasus webhook terlambat/gagal tanpa menahan balasan /start.
-        spawn_background(
-            _refresh_active_order_status(
-                context.bot,
-                active,
-                paket,
-                active.get('user_name', update.effective_user.full_name),
-            ),
-            name=f"start-refresh-{active['order_id']}",
-        )
-
         total = active.get("harga_dibayar") or paket["harga"]
         text = (
             f"<b>⏳ ORDER AKTIF</b>\n"
@@ -5906,8 +5847,8 @@ async def _buat_order_baru(update, context, query, user_id, user_name, paket, or
         if not trans_data:
             if outcome == 'existing':
                 text = (
-                    _unresolved_invoice_text(existing['order_id'])
-                    if existing and existing['status'] == _INVOICE_UNRESOLVED
+                    _unresolved_invoice_text(existing['order_id'], existing['status'])
+                    if existing and existing['status'] in {_INVOICE_UNRESOLVED, 'payment_review'}
                     else "⏳ Kamu sudah punya pesanan aktif. Ketik /start untuk melihatnya."
                 )
             elif outcome == 'uncertain':
@@ -6412,21 +6353,14 @@ async def _ensure_payment_task_for_order(bot, order: dict, paket: dict, user_nam
         if existing and not existing.done():
             return
 
-    expiry_dt = parse_provider_datetime(order.get('payment_expires_at'))
-    if expiry_dt is not None:
-        timeout_seconds = max(1, int((expiry_dt - now_wib()).total_seconds()))
-    else:
-        timeout_seconds = AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS
-    amount = order.get('harga_dibayar') or paket.get('harga', 0)
+    deadline = _payment_deadline(order)
+    if deadline is None or deadline <= now_wib():
+        return
+    amount = order.get('harga_dibayar') or (paket or {}).get('harga', 0)
     _start_payment_task(
-        bot,
-        order_id=order['order_id'],
-        paket_id=order['paket_id'],
-        user_id=user_id,
-        user_name=user_name,
-        amount=amount,
-        timeout_seconds=timeout_seconds,
-        paket=paket,
+        bot, order_id=order['order_id'], paket_id=order['paket_id'],
+        user_id=user_id, user_name=user_name, amount=amount,
+        timeout_seconds=max(1, math.ceil((deadline - now_wib()).total_seconds())), paket=paket,
     )
 
 
@@ -6443,141 +6377,184 @@ async def _check_order_status(order_id):
         return row
     return await run_db(_check_order_status_sync, order_id)
 
+_OVERDUE_PAYMENT_SQL = """
+    status IN ('waiting', 'payment_review') AND order_id IS NOT NULL
+    AND payment_verified_at IS NULL
+    AND (
+        status = 'payment_review'
+        OR COALESCE(payment_expires_at, created_at + %s * INTERVAL '1 second', '-infinity') <= NOW()
+    )
+"""
+
+
+@async_wrap_admin
+def _overdue_payment_batch(after_id, *, count_only=False):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        if count_only:
+            cursor.execute("SELECT COUNT(*) AS total FROM orders WHERE " + _OVERDUE_PAYMENT_SQL,
+                           (AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS,))
+            return cursor.fetchone()['total']
+        cursor.execute(
+            "SELECT * FROM orders WHERE " + _OVERDUE_PAYMENT_SQL + " AND id > %s ORDER BY id LIMIT 6",
+            (AUTOGOPAY_DEFAULT_TIMEOUT_SECONDS, after_id),
+        )
+        return [dict(row) for row in cursor]
+
+
+async def _payment_reconciliation_loop(bot):
+    # A single sequential worker, at most six lookups per batch. At restart
+    # PostgreSQL supplies the queue again, independently of in-memory timers.
+    after_id = 0
+    while True:
+        try:
+            orders = await _overdue_payment_batch(after_id)
+            for order in orders:
+                after_id = order['id']
+                if (order['user_id'], order['order_id']) not in _payment_tasks:
+                    await _check_provider_order(bot, order, deadline_reached=True)
+                await asyncio.sleep(1)
+            if len(orders) < 6:
+                after_id = 0
+                await asyncio.sleep(300)
+            else:
+                await asyncio.sleep(15)
+        except Exception as error:
+            logger.warning("[PAYMENT] Rekonsiliasi tertunda (%s)", type(error).__name__)
+            await asyncio.sleep(30)
+
+
+async def _check_provider_order(bot, order, *, deadline_reached=False, paket=None):
+    reference = order.get('provider_transaction_id')
+    provider = str(order.get('payment_provider') or 'gopay').lower()
+    check_status = _autogopay_get_shopeepay_status if provider == 'shopeepay' else _autogopay_get_status
+    amount = order.get('harga_dibayar') or (paket or {}).get('harga', 0)
+    transaction = await check_status(reference, amount) if reference else None
+    state = transaction['status'] if transaction else None
+    if state == 'completed':
+        await _handle_payment_success(bot, order['order_id'], order['paket_id'],
+                                      order['user_id'], order.get('user_name') or 'User',
+                                      amount, transaction, paket=paket)
+        return True
+    if state in payment_status.TERMINAL_UNPAID:
+        target = state
+    elif deadline_reached:
+        target = 'payment_review'
+    else:
+        if state == 'waiting' and transaction.get('provider_status') != order.get('provider_status'):
+            await update_order_provider_status(order['order_id'], transaction.get('provider_status'))
+            order['provider_status'] = transaction.get('provider_status')
+        return False
+    saved = await _order_transition(order_delivery.reconcile_invoice, order['order_id'],
+                                    reference, target, transaction.get('provider_status') if transaction else None)
+    if saved:
+        _invalidate_order_caches(saved['user_id'])
+        if bot is not None:
+            await _notify_payment_reconciliation(bot, saved, paket)
+    elif state == 'not_found' and order['status'] == 'payment_review':
+        await update_order_provider_status(order['order_id'], transaction['provider_status'])
+    return True
+
+
+@emoji_surface('payment_status')
+async def _notify_payment_reconciliation(bot, order, paket):
+    order_id, user_id, status = order['order_id'], order['user_id'], order['status']
+    row = await _check_order_status(order_id)
+    if not row or row['status'] != status:
+        return
+    await _safe_delete_chat_message(bot, user_id, order.get('buyer_msg_id'), "QRIS kedaluwarsa")
+    if status == 'payment_review':
+        buyer_text = _unresolved_invoice_text(order_id, status)
+        title, extra = "⏳ <b>PEMBAYARAN DIREKONSILIASI</b>", "Status final dari gateway belum tersedia."
+    else:
+        expired = status == 'expired'
+        await set_cooldown_db(user_id)
+        cooldown = await get_cooldown_sisa_db(user_id)
+        buyer_text = (
+            "<b>⏰ SESI BERAKHIR</b>" if expired else "<b>❌ INVOICE DIBATALKAN</b>"
+        ) + (
+            "\n========================\n\n"
+            f"Status sudah dikonfirmasi oleh provider.\nOrder ID: {esc(order_id)}\n\n"
+            f"⏳ Kamu bisa membuat pesanan baru dalam <b>{cooldown} menit</b>.\n"
+            "Ketik /start untuk membuka toko. Hubungi admin jika dana sudah terpotong."
+        )
+        title = "⏰ <b>ORDER EXPIRED</b>" if expired else "❌ <b>INVOICE DIBATALKAN</b>"
+        extra = "Status akhir terkonfirmasi dari gateway."
+    try:
+        row = await _check_order_status(order_id)
+        if not row or row['status'] != status:
+            return
+        await bot.send_message(chat_id=user_id, text=buyer_text,
+                               parse_mode=None if status == 'payment_review' else "HTML",
+                               **_telegram_background_options(bot))
+    except telegram.error.TelegramError as error:
+        logger.info("[PAYMENT] Notifikasi buyer tidak terkirim (%s)", type(error).__name__)
+
+    row = await _check_order_status(order_id)
+    if not row or row['status'] != status:
+        return
+    # Delete only the previous snapshot's message. Do not delete a delivery
+    # notification that a late payment may have posted in the meantime.
+    channel = await get_setting('notif_channel_id')
+    target = int(channel) if channel else ADMIN_ID
+    if order.get('admin_msg_id'):
+        await _safe_delete_chat_message(bot, target, order['admin_msg_id'], "status order sebelumnya")
+    product = paket or await get_product(order['paket_id']) or {
+        "emoji": "📦", "nama": order['paket_id'], "harga": 0,
+    }
+    msg_id = await kirim_notif(bot, _format_order_notif(
+        title, order.get('user_name') or 'User', user_id, product, order_id, extra=extra,
+    ))
+    if msg_id and not await _save_reconciliation_message(order_id, status, msg_id):
+        await _safe_delete_chat_message(bot, target, msg_id, "status order yang sudah berubah")
+
+
+@async_wrap
+def _save_reconciliation_message(order_id, status, message_id):
+    with db_session_safe() as conn, conn.cursor() as cursor:
+        cursor.execute("UPDATE orders SET admin_msg_id=%s WHERE order_id=%s AND status=%s "
+                       "AND payment_verified_at IS NULL", (message_id, order_id, status))
+        return cursor.rowcount == 1
+
+
 @emoji_surface('payment_status')
 async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
                              user_name: str, amount: int, timeout_seconds: int,
                              paket: dict = None):
     started_at = _time.monotonic()
-    elapsed = 0
     try:
         order = await get_order_by_id(order_id)
         if not order or order['status'] != 'waiting':
             return
-        transaction_id = order.get("provider_transaction_id")
-        payment_provider = str((order or {}).get("payment_provider") or "gopay").lower()
-        last_provider_status = str((order or {}).get("provider_status") or "").lower()
-        if not transaction_id:
-            logger.error(f"[PAYMENT] transaction_id AutoGoPay tidak ditemukan untuk {order_id}")
-            return
-
-        last_db_check_elapsed = -30
+        order = dict(order)
+        deadline = _payment_deadline(order)
+        if deadline is not None:
+            timeout_seconds = max(0, (deadline - now_wib()).total_seconds())
+        last_db_check = -30
         while True:
             elapsed = _time.monotonic() - started_at
-            if elapsed >= timeout_seconds:
-                break
-            # Webhook-first: polling cepat hanya 30 detik pertama, lalu makin jarang.
-            if elapsed < 30:
-                interval = AUTOGOPAY_POLL_FAST_SECONDS
-            elif elapsed < 120:
-                interval = AUTOGOPAY_POLL_MEDIUM_SECONDS
-            elif elapsed < 300:
-                interval = AUTOGOPAY_POLL_SLOW_SECONDS
-            else:
-                interval = AUTOGOPAY_POLL_VERY_SLOW_SECONDS
-
-            sleep_for = min(interval, timeout_seconds - elapsed)
-            await asyncio.sleep(sleep_for)
+            remaining = timeout_seconds - elapsed
+            if remaining <= 0:
+                await _check_provider_order(bot, order, deadline_reached=True, paket=paket)
+                return
+            interval = (
+                AUTOGOPAY_POLL_FAST_SECONDS if elapsed < 30 else
+                AUTOGOPAY_POLL_MEDIUM_SECONDS if elapsed < 120 else
+                AUTOGOPAY_POLL_SLOW_SECONDS if elapsed < 300 else AUTOGOPAY_POLL_VERY_SLOW_SECONDS
+            )
+            await asyncio.sleep(min(interval, remaining))
             elapsed = _time.monotonic() - started_at
-            if elapsed >= timeout_seconds:
-                break
-
-            # Cek status lokal periodik agar task berhenti jika order diubah dari jalur lain.
-            if elapsed - last_db_check_elapsed >= 30:
+            deadline_reached = elapsed >= timeout_seconds
+            if deadline_reached or elapsed - last_db_check >= 30:
                 row = await _check_order_status(order_id)
-                last_db_check_elapsed = elapsed
+                last_db_check = elapsed
                 if not row or row['status'] != 'waiting':
                     return
-
-            if payment_provider == "shopeepay":
-                trans = await _autogopay_get_shopeepay_status(transaction_id, amount)
-            else:
-                trans = await _autogopay_get_status(transaction_id, amount)
-            if not trans:
-                continue
-            current_provider_status = str(trans.get("provider_status") or "").lower()
-            if current_provider_status and current_provider_status != last_provider_status:
-                await update_order_provider_status(order_id, current_provider_status)
-                last_provider_status = current_provider_status
-
-            if trans.get('status') == 'completed':
-                logger.info(f"[PAYMENT POLL] Settlement terdeteksi: {order_id}")
-                await _handle_payment_success(bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket)
+            if await _check_provider_order(bot, order, deadline_reached=deadline_reached, paket=paket):
                 return
-
-        row = await _check_order_status(order_id)
-        if not row or row['status'] != 'waiting':
-            return
-
-        if payment_provider == "shopeepay":
-            trans = await _autogopay_get_shopeepay_status(transaction_id, amount)
-        else:
-            trans = await _autogopay_get_status(transaction_id, amount)
-        outage_delay = 20
-        while trans is None:
-            await asyncio.sleep(outage_delay)
-            row = await _check_order_status(order_id)
-            if not row or row['status'] != 'waiting':
-                return
-            status_check = _autogopay_get_shopeepay_status if payment_provider == "shopeepay" else _autogopay_get_status
-            trans = await status_check(transaction_id, amount)
-            outage_delay = min(outage_delay * 2, 120)
-        current_provider_status = str(trans.get("provider_status") or "").lower()
-        if current_provider_status and current_provider_status != last_provider_status:
-            await update_order_provider_status(order_id, current_provider_status)
-        if trans.get('status') == 'completed':
-            await _handle_payment_success(bot, order_id, paket_id, user_id, user_name, amount, trans, paket=paket)
-            return
-
-        if await update_order_status(order_id, 'expired') is None:
-            return
-        if amount:
-            await cancel_transaction(order_id, amount)
-        expired = await _check_order_status(order_id)
-        if not expired or expired['status'] != 'expired':
-            return
-        spawn_background(
-            hapus_qris_buyer_lama(bot, order_id, user_id),
-            name=f"cleanup-expired-qr-{order_id}"
-        )
-        await set_cooldown_db(user_id)
-        cooldown_sisa = await get_cooldown_sisa_db(user_id)
-
-        try:
-            await bot.send_message(
-                chat_id=user_id,
-                text=(
-                    "<b>⏰ SESI BERAKHIR</b>\n"
-                    "========================\n\n"
-                    "Pesanan telah dibatalkan otomatis.\n\n"
-                    f"Alasan: Pembayaran tidak diterima dalam waktu yang ditentukan.\n\n"
-                    f"⏳ Kamu bisa membuat pesanan baru dalam <b>{cooldown_sisa} menit</b>.\n\n"
-                    "Ketik /start untuk membuat pesanan baru."
-                ),
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            logger.debug(f"Gagal kirim notif expired ke buyer: {e}")
-
-        async def _expired_admin_finalize():
-            await hapus_notif_lama(bot, order_id)
-            paket_exp = paket or await get_product(paket_id) or {"emoji": "📦", "nama": paket_id}
-            msg_id = await kirim_notif(
-                bot,
-                _format_order_notif(
-                    "⏰ <b>ORDER EXPIRED</b>",
-                    user_name, user_id, paket_exp, order_id,
-                    extra="ℹ️ Buyer tidak bayar sampai waktu habis"
-                )
-            )
-            if msg_id:
-                await set_admin_msg_id(order_id, msg_id)
-
-        spawn_background(_expired_admin_finalize(), name=f"expired-admin-{order_id}")
-
     except (psycopg2.Error, psycopg2.pool.PoolError):
         logger.warning("[PAYMENT] Poll transaksi tertunda karena database")
         await asyncio.sleep(10)
-        remaining = max(1, int(timeout_seconds - (_time.monotonic() - started_at)))
+        remaining = max(1, math.ceil(timeout_seconds - (_time.monotonic() - started_at)))
         asyncio.get_running_loop().call_soon(
             _start_payment_task, bot, order_id, paket_id, user_id, user_name, amount, remaining, paket
         )
@@ -6589,6 +6566,7 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
             key = (user_id, order_id)
             if _payment_tasks.get(key) is current_task:
                 _payment_tasks.pop(key, None)
+
 
 def _split_required_ids(requires_str: str) -> list:
     return [pid.strip() for pid in (requires_str or '').split(',') if pid.strip()]
@@ -10514,32 +10492,52 @@ def _process_health():
     return int(now - _PROCESS_STARTED), cpu_percent, rss_mib
 
 
+def _gateway_health_status(observation, circuit=None):
+    if observation is None:
+        return 'Belum Diperiksa'
+    healthy, observed_at = observation
+    if now_wib() - observed_at > timedelta(minutes=15):
+        status = 'Data Kedaluwarsa'
+    elif circuit is not None and circuit.degraded and (healthy or circuit.probing):
+        status = 'Pemulihan'
+    else:
+        status = 'Normal' if healthy else 'Gangguan'
+    return f"{status} · {observed_at:%d/%m %H:%M:%S} WIB"
+
+
 def _gateway_health_lines():
-    lines = []
     if not AUTOGOPAY_API_KEY:
         return ["AutoGoPay · Tidak Tersedia"]
-    for source in ('GoPay', 'ShopeePay', 'Webhook'):
-        observation = _gateway_observations.get(source)
-        if not observation or now_wib() - observation[1] > timedelta(minutes=15):
-            lines.append(f"{source} · Belum Diperiksa")
-            continue
-        healthy, observed_at = observation
-        provider = source.lower()
-        recovering = provider in _gateway_create_circuits and _gateway_create_circuits[provider].degraded
-        status = 'Gangguan/Pemulihan' if recovering else 'Normal' if healthy else 'Gangguan'
-        lines.append(f"{source} · {status} ({observed_at:%H:%M} WIB)")
-    return lines
+    observations = [('Koneksi gateway', None)]
+    for provider, label in _GATEWAY_LABELS.items():
+        observations.extend(((label + ' · Buat QR', _gateway_create_circuits[provider]),
+                             (label + ' · Cek transaksi', _gateway_status_circuits[provider])))
+    observations.append(('Webhook', None))
+    return [f"{label} · {_gateway_health_status(_gateway_observations.get(label), circuit)}"
+            for label, circuit in observations]
 
 
-async def _health_snapshot_text(bot, *, running):
+async def _probe_gateway_connection():
+    """A transport-only probe. A gateway response does not prove invoice status."""
+    session = await get_http_session()
+    try:
+        async with session.head(f"{AUTOGOPAY_BASE_URL}/", timeout=3, allow_redirects=False) as response:
+            healthy = response.status < 500 and response.status not in (403, 429)
+    except (asyncio.TimeoutError, aiohttp.ClientError):
+        healthy = False
+    _record_gateway_observation('Koneksi gateway', healthy)
+
+
+async def _health_snapshot_text(bot, *, running, refresh=False):
     global _health_snapshot
     async with _health_lock:
-        if _health_snapshot and _time.monotonic() - _health_snapshot[0] < 15:
+        cache_seconds = 3 if refresh else 15
+        if _health_snapshot and _time.monotonic() - _health_snapshot[0] < cache_seconds:
             return _health_snapshot[1]
 
         async def monitor_status():
             if _account_monitor is None:
-                return "Tidak Tersedia"
+                return None
             try:
                 report = await asyncio.wait_for(_account_monitor.client.call("system"), timeout=2.5)
                 return {
@@ -10550,19 +10548,26 @@ async def _health_snapshot_text(bot, *, running):
             except Exception:
                 return "Gangguan · service tidak merespons pemeriksaan"
 
-        db, telegram, monitor = await asyncio.gather(
+        async def overdue_count():
+            try:
+                return await asyncio.wait_for(_overdue_payment_batch(0, count_only=True), 2.5)
+            except (asyncio.TimeoutError, psycopg2.Error, psycopg2.pool.PoolError):
+                return "Tidak tersedia"
+
+        db, telegram, monitor, overdue, _ = await asyncio.gather(
             _time_health_probe(_probe_database(), 2.5),
             _time_health_probe(bot.get_me(), 3),
-            monitor_status(),
+            monitor_status(), overdue_count(),
+            _probe_gateway_connection() if AUTOGOPAY_API_KEY else asyncio.sleep(0),
         )
         uptime, cpu, rss = _process_health()
         duration = str(timedelta(seconds=uptime))
-        active_tasks = set(_background_tasks)
-        active_tasks.update(_payment_tasks.values())
+        payment_tasks = {task for task in _payment_tasks.values() if not task.done()}
+        background_tasks = set(_background_tasks) - payment_tasks
         if _account_monitor is not None:
             for view in (_account_monitor, *_account_monitor.actor_views.values()):
-                active_tasks.update((view.task, view.refresh_task, view.qr_runner))
-        amount = sum(task is not None and not task.done() for task in active_tasks)
+                background_tasks.update((view.task, view.refresh_task, view.qr_runner))
+        background_count = sum(task is not None and not task.done() for task in background_tasks)
         db_status = f"Normal · {db[1]} ms" if db[0] else "Gangguan"
         telegram_status = f"Normal · {telegram[1]} ms" if telegram[0] else "Gangguan"
         ram = f"{rss:.1f} MiB RSS" if rss is not None else "Tidak Tersedia"
@@ -10574,9 +10579,11 @@ async def _health_snapshot_text(bot, *, running):
             f"RAM proses · {ram}",
             f"Database · {db_status}",
             f"Telegram API · {telegram_status}",
-            f"Account Monitor · {monitor}",
-            f"Background task aktif · {amount}", "",
+            *([f"Account Monitor · {monitor}"] if monitor is not None else []),
+            f"Background task aktif · {background_count}",
+            f"Payment task aktif · {len(payment_tasks)}", "",
             "<b>Payment gateway</b>",
+            f"Lewat batas, belum direkonsiliasi · {overdue}",
             *_gateway_health_lines(), "",
             f"Diperbarui {now_wib():%d/%m/%Y %H:%M:%S} WIB",
         ])
@@ -10592,10 +10599,12 @@ async def admpanel_health(update, context):
         await _fast_callback_ack(query, "⛔ Hanya Owner dan Super Admin.")
         return
     await _fast_callback_ack(query)
-    text = await _health_snapshot_text(context.bot, running=context.application.running)
+    text = await _health_snapshot_text(
+        context.bot, running=context.application.running, refresh=query.data.endswith('|refresh'),
+    )
     try:
         await query.edit_message_text(text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔄 Refresh", callback_data="admpanel_health")],
+            [InlineKeyboardButton("🔄 Refresh", callback_data="admpanel_health|refresh")],
             [styled_button("⬅️ Kembali", style="primary", callback_data="admpanel_back")],
         ]))
     except telegram.error.BadRequest as exc:
@@ -12267,7 +12276,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admin_manual_confirm, pattern="^adm_konfirm\\|"))
 
     # Admin Main Panel Navigation Flow
-    app.add_handler(CallbackQueryHandler(admpanel_health, pattern="^admpanel_health$"))
+    app.add_handler(CallbackQueryHandler(admpanel_health, pattern=r"^admpanel_health(?:\|refresh)?$"))
     app.add_handler(CallbackQueryHandler(admpanel_back,            pattern="^admpanel_back$"))
     app.add_handler(CallbackQueryHandler(admpanel_produk,          pattern="^admpanel_produk$"))
     app.add_handler(CallbackQueryHandler(admpanel_orders,          pattern="^admpanel_orders$"))

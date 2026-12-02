@@ -94,7 +94,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             session = await stack.enter_async_context(ClientSession())
             patcher = patch.multiple(
                 store, AUTOGOPAY_BASE_URL=f'http://127.0.0.1:{runner.addresses[0][1]}',
-                AUTOGOPAY_HTTP_TIMEOUT=0.05, AUTOGOPAY_API_KEY='fixture',
+                AUTOGOPAY_HTTP_TIMEOUT=0.25, AUTOGOPAY_API_KEY='fixture',
                 SHOPEEPAY_FALLBACK_ENABLED=True, _current_bot=self.bot,
                 _gateway_create_circuits={key: GatewayCircuit(2, 5) for key in ('gopay', 'shopeepay')},
                 _gateway_status_circuits={key: GatewayCircuit(2, 5, 1) for key in ('gopay', 'shopeepay')},
@@ -109,7 +109,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def response(self, request):
         path = request.path
-        body = await request.json()
+        body = await request.json() if request.method == "POST" else dict(request.query)
         self.calls.append((path, body))
         behavior = self.behavior.get(path, 'ok')
         if behavior in ('pause', 'timeout'):
@@ -117,7 +117,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             if behavior == 'pause':
                 await self.release.wait()
             else:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.5)
         if behavior == 'invalid':
             return web.Response(status=200, text='upstream proxy document')
         if behavior == 'unavailable':
@@ -125,8 +125,20 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         if behavior == 'rejected':
             return web.json_response({'success':False}, status=400)
         if path == '/qris/status':
-            return web.json_response({'success':True,'data':{
-                'transaction_id':body['transaction_id'],'transaction_status':'settlement','amount':5000}})
+            reference = body['transaction_id']
+            if behavior == 'expired':
+                return web.json_response({'success': False, 'message': 'Transaction expired',
+                    'data': {'transaction_id': reference, 'transaction_status': 'expire'}})
+            if behavior == 'wrong_id':
+                reference = 'unrelated'
+            if behavior == 'not_found':
+                return web.json_response({'success': False, 'message': 'Transaction not found'})
+            return web.json_response({'success': True, 'data': {
+                'transaction_id': reference, 'transaction_status': 'settlement', 'amount': 5000}})
+        if path == '/shopeepay/qris/status':
+            return web.json_response({'success': True, 'data': {
+                'order_sn': body['order_sn'], 'paid': True,
+                'order_status': 1, 'amount': 4000 if behavior == 'wrong_amount' else 5000}})
         item = {'amount': body['amount']}
         item['order_sn' if path == self.shopee else 'transaction_id'] = f'fixture-{len(self.calls)}'
         if behavior != 'partial':
@@ -135,6 +147,20 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def create(self, prepare=None):
         return await store.create_transaction_qris(5000, prepare or AsyncMock(return_value=None))
+
+    async def test_authenticated_status_binds_outcomes_to_requested_invoice(self):
+        self.behavior['/qris/status'] = 'expired'
+        result = await store._autogopay_get_status('fixture-go', 5000)
+        self.assertEqual((result['status'], result['provider_transaction_id']), ('expired', 'fixture-go'))
+        self.behavior['/qris/status'] = 'wrong_id'
+        self.assertIsNone(await store._autogopay_get_status('fixture-go', 5000))
+        self.behavior['/qris/status'] = 'not_found'
+        result = await store._autogopay_get_status('fixture-go', 5000)
+        self.assertEqual(result['status'], 'not_found')
+        result = await store._autogopay_get_shopeepay_status('fixture-shopee', 5000)
+        self.assertEqual((result['status'], result['amount']), ('completed', 5000))
+        self.behavior['/shopeepay/qris/status'] = 'wrong_amount'
+        self.assertIsNone(await store._autogopay_get_shopeepay_status('fixture-shopee', 5000))
 
     async def test_primary_normal_and_definitive_rejection_only(self):
         result, outcome = await self.create()

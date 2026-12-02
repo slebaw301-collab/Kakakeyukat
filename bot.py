@@ -313,7 +313,7 @@ TOKEN = os.environ.get("BOT_TOKEN")
 _ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "")
 DATABASE_URL = os.environ.get("DATABASE_URL")
 APP_ENV = os.environ.get("APP_ENV") or os.environ.get("ENV") or "development"
-BOT_RELEASE = "2026-12-03-payment-reconciliation"
+BOT_RELEASE = "2026-12-03-payment-deadline-notice"
 _PROCESS_STARTED = _time.monotonic()
 _PROCESS_CPU_SAMPLE = (_PROCESS_STARTED, _time.process_time())
 
@@ -3459,9 +3459,10 @@ def _finish_invoice_creation_sync(order_id, provider, invoice=None, expiry=None)
 def _unresolved_invoice_text(order_id, status=None):
     if status == 'payment_review':
         return (
-            "⏳ Waktu pembayaran sudah berakhir. Status pembayaran masih diverifikasi.\n"
-            f"Order ID: {order_id}\n"
-            "Jangan bayar QR lama atau membuat pembayaran ulang. Hubungi admin jika dana sudah terpotong."
+            "⏰ SESI PEMBAYARAN BERAKHIR\n"
+            f"Order ID: {order_id}\n\n"
+            "Status pembayaran sedang diverifikasi. Invoice baru ditahan sampai statusnya terkonfirmasi. "
+            "Jangan bayar QR lama. Hubungi admin jika dana sudah terpotong."
         )
     return (
         "⏳ Status pembuatan invoice belum pasti. Pesanan ini sedang menunggu pengecekan.\n"
@@ -6415,7 +6416,7 @@ async def _payment_reconciliation_loop(bot):
                 await asyncio.sleep(1)
             if len(orders) < 6:
                 after_id = 0
-                await asyncio.sleep(300)
+                await asyncio.sleep(30)
             else:
                 await asyncio.sleep(15)
         except Exception as error:
@@ -6423,12 +6424,28 @@ async def _payment_reconciliation_loop(bot):
             await asyncio.sleep(30)
 
 
-async def _check_provider_order(bot, order, *, deadline_reached=False, paket=None):
+async def _check_provider_order(bot, order, *, deadline_reached=False, lookup_timeout=None, paket=None):
     reference = order.get('provider_transaction_id')
+    if deadline_reached and order['status'] == 'waiting':
+        # The local deadline closes the buyer's QR before waiting on the provider.
+        # The atomic review transition also claims the one-time buyer notice.
+        saved = await _order_transition(order_delivery.reconcile_invoice, order['order_id'],
+                                        reference, 'payment_review', None)
+        if saved:
+            _invalidate_order_caches(saved['user_id'])
+            if bot is not None:
+                await _notify_payment_reconciliation(bot, saved, paket)
+        return True
+
     provider = str(order.get('payment_provider') or 'gopay').lower()
     check_status = _autogopay_get_shopeepay_status if provider == 'shopeepay' else _autogopay_get_status
     amount = order.get('harga_dibayar') or (paket or {}).get('harga', 0)
-    transaction = await check_status(reference, amount) if reference else None
+    transaction = None
+    if reference:
+        try:
+            transaction = await asyncio.wait_for(check_status(reference, amount), timeout=lookup_timeout)
+        except asyncio.TimeoutError:
+            return False
     state = transaction['status'] if transaction else None
     if state == 'completed':
         await _handle_payment_success(bot, order['order_id'], order['paket_id'],
@@ -6449,45 +6466,49 @@ async def _check_provider_order(bot, order, *, deadline_reached=False, paket=Non
     if saved:
         _invalidate_order_caches(saved['user_id'])
         if bot is not None:
-            await _notify_payment_reconciliation(bot, saved, paket)
+            notify_buyer = not (order['status'] == 'payment_review' and target == 'expired')
+            await _notify_payment_reconciliation(bot, saved, paket, notify_buyer=notify_buyer)
     elif state == 'not_found' and order['status'] == 'payment_review':
         await update_order_provider_status(order['order_id'], transaction['provider_status'])
     return True
 
 
 @emoji_surface('payment_status')
-async def _notify_payment_reconciliation(bot, order, paket):
+async def _notify_payment_reconciliation(bot, order, paket, *, notify_buyer=True):
     order_id, user_id, status = order['order_id'], order['user_id'], order['status']
     row = await _check_order_status(order_id)
     if not row or row['status'] != status:
         return
-    await _safe_delete_chat_message(bot, user_id, order.get('buyer_msg_id'), "QRIS kedaluwarsa")
+    if notify_buyer:
+        await _safe_delete_chat_message(bot, user_id, order.get('buyer_msg_id'), "QRIS kedaluwarsa")
     if status == 'payment_review':
         buyer_text = _unresolved_invoice_text(order_id, status)
         title, extra = "⏳ <b>PEMBAYARAN DIREKONSILIASI</b>", "Status final dari gateway belum tersedia."
     else:
         expired = status == 'expired'
         await set_cooldown_db(user_id)
-        cooldown = await get_cooldown_sisa_db(user_id)
-        buyer_text = (
-            "<b>⏰ SESI BERAKHIR</b>" if expired else "<b>❌ INVOICE DIBATALKAN</b>"
-        ) + (
-            "\n========================\n\n"
-            f"Status sudah dikonfirmasi oleh provider.\nOrder ID: {esc(order_id)}\n\n"
-            f"⏳ Kamu bisa membuat pesanan baru dalam <b>{cooldown} menit</b>.\n"
-            "Ketik /start untuk membuka toko. Hubungi admin jika dana sudah terpotong."
-        )
+        if notify_buyer:
+            cooldown = await get_cooldown_sisa_db(user_id)
+            buyer_text = (
+                "<b>⏰ SESI BERAKHIR</b>" if expired else "<b>❌ INVOICE DIBATALKAN</b>"
+            ) + (
+                "\n========================\n\n"
+                f"Status sudah dikonfirmasi oleh provider.\nOrder ID: {esc(order_id)}\n\n"
+                f"⏳ Kamu bisa membuat pesanan baru dalam <b>{cooldown} menit</b>.\n"
+                "Ketik /start untuk membuka toko. Hubungi admin jika dana sudah terpotong."
+            )
         title = "⏰ <b>ORDER EXPIRED</b>" if expired else "❌ <b>INVOICE DIBATALKAN</b>"
         extra = "Status akhir terkonfirmasi dari gateway."
-    try:
-        row = await _check_order_status(order_id)
-        if not row or row['status'] != status:
-            return
-        await bot.send_message(chat_id=user_id, text=buyer_text,
-                               parse_mode=None if status == 'payment_review' else "HTML",
-                               **_telegram_background_options(bot))
-    except telegram.error.TelegramError as error:
-        logger.info("[PAYMENT] Notifikasi buyer tidak terkirim (%s)", type(error).__name__)
+    if notify_buyer:
+        try:
+            row = await _check_order_status(order_id)
+            if not row or row['status'] != status:
+                return
+            await bot.send_message(chat_id=user_id, text=buyer_text,
+                                   parse_mode=None if status == 'payment_review' else "HTML",
+                                   **_telegram_background_options(bot))
+        except telegram.error.TelegramError as error:
+            logger.info("[PAYMENT] Notifikasi buyer tidak terkirim (%s)", type(error).__name__)
 
     row = await _check_order_status(order_id)
     if not row or row['status'] != status:
@@ -6549,7 +6570,9 @@ async def _payment_poll_loop(bot, order_id: str, paket_id: str, user_id: int,
                 last_db_check = elapsed
                 if not row or row['status'] != 'waiting':
                     return
-            if await _check_provider_order(bot, order, deadline_reached=deadline_reached, paket=paket):
+            remaining = timeout_seconds - (_time.monotonic() - started_at)
+            if await _check_provider_order(bot, order, deadline_reached=remaining <= 0,
+                                           lookup_timeout=remaining, paket=paket):
                 return
     except (psycopg2.Error, psycopg2.pool.PoolError):
         logger.warning("[PAYMENT] Poll transaksi tertunda karena database")

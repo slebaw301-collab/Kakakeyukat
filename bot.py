@@ -1737,10 +1737,9 @@ async def cancel_transaction(order_id, amount=0):
     if str(order.get("payment_provider") or "").lower() == "shopeepay":
         logger.info("[SHOPEEPAY] Tidak ada endpoint cancel; perubahan status hanya lokal di bot.")
         return None
-    result = await _autogopay_cancel_transaction(transaction_id)
-    if result is not None:
-        await update_order_provider_status(order_id, "cancel")
-    return result
+    # A cancel acknowledgement can be ambiguous. Only the bound status
+    # lookup or signed settlement may retire the durable review marker.
+    return await _autogopay_cancel_transaction(transaction_id)
 
 # =================== QR CODE GENERATOR ===================
 
@@ -3175,8 +3174,12 @@ def _update_order_status_sync(order_id, status):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             c.execute(
-                "UPDATE orders SET status=%s WHERE order_id=%s AND status IN ('waiting','pending') RETURNING user_id",
-                (status, order_id),
+                """UPDATE orders SET status=%s,
+                       provider_status=CASE WHEN %s='cancelled' AND NULLIF(provider_transaction_id,'') IS NOT NULL
+                                            THEN 'cancel_review' ELSE provider_status END
+                   WHERE order_id=%s AND status IN ('waiting','pending')
+                     AND payment_verified_at IS NULL RETURNING user_id""",
+                (status, status, order_id),
             )
             row = c.fetchone()
             return row.get('user_id') if row else None
@@ -3247,7 +3250,7 @@ def update_order_provider_status(order_id: str, provider_status: str):
     with db_session_safe() as conn:
         with conn.cursor() as c:
             c.execute(
-                "UPDATE orders SET provider_status=%s WHERE order_id=%s AND payment_verified_at IS NULL AND provider_status IS DISTINCT FROM %s",
+                "UPDATE orders SET provider_status=%s WHERE order_id=%s AND payment_verified_at IS NULL AND status<>'cancelled' AND provider_status IS DISTINCT FROM %s",
                 (str(provider_status).lower(), order_id, str(provider_status).lower())
             )
 
@@ -6379,11 +6382,10 @@ async def _check_order_status(order_id):
     return await run_db(_check_order_status_sync, order_id)
 
 _OVERDUE_PAYMENT_SQL = """
-    status IN ('waiting', 'payment_review') AND order_id IS NOT NULL
-    AND payment_verified_at IS NULL
-    AND (
-        status = 'payment_review'
-        OR COALESCE(payment_expires_at, created_at + %s * INTERVAL '1 second', '-infinity') <= NOW()
+    order_id IS NOT NULL AND payment_verified_at IS NULL AND (
+        (status='cancelled' AND provider_status='cancel_review' AND NULLIF(provider_transaction_id,'') IS NOT NULL)
+        OR status='payment_review'
+        OR (status='waiting' AND COALESCE(payment_expires_at, created_at + %s * INTERVAL '1 second', '-infinity') <= NOW())
     )
 """
 
@@ -6402,17 +6404,35 @@ def _overdue_payment_batch(after_id, *, count_only=False):
         return [dict(row) for row in cursor]
 
 
+def _finish_cancel_review(cursor, order_id, reference, outcome):
+    cursor.execute(
+        """UPDATE orders SET provider_status=%s WHERE order_id=%s AND provider_transaction_id=%s
+           AND status='cancelled' AND provider_status='cancel_review' AND payment_verified_at IS NULL
+           RETURNING user_id""", (outcome, order_id, reference),
+    )
+    return cursor.fetchone()
+
+
 async def _payment_reconciliation_loop(bot):
     # A single sequential worker, at most six lookups per batch. At restart
     # PostgreSQL supplies the queue again, independently of in-memory timers.
     after_id = 0
+    retry_at = {}
     while True:
         try:
             orders = await _overdue_payment_batch(after_id)
+            now = _time.monotonic()
+            retry_at = {key: due for key, due in retry_at.items() if due > now}
             for order in orders:
                 after_id = order['id']
+                if order['id'] in retry_at:
+                    continue
                 if (order['user_id'], order['order_id']) not in _payment_tasks:
                     await _check_provider_order(bot, order, deadline_reached=True)
+                    if order['status'] == 'cancelled':
+                        deadline = _payment_deadline(order)
+                        delay = 60 if deadline and now_wib() < deadline else 900
+                        retry_at[order['id']] = _time.monotonic() + delay
                 await asyncio.sleep(1)
             if len(orders) < 6:
                 after_id = 0
@@ -6451,6 +6471,22 @@ async def _check_provider_order(bot, order, *, deadline_reached=False, lookup_ti
         await _handle_payment_success(bot, order['order_id'], order['paket_id'],
                                       order['user_id'], order.get('user_name') or 'User',
                                       amount, transaction, paket=paket)
+        return True
+    if order['status'] == 'cancelled':
+        # Keep the local cancellation, including after restart. A late
+        # settlement above is handled by settle() and the existing admin review.
+        outcome = state
+        if state not in payment_status.TERMINAL_UNPAID:
+            deadline = _payment_deadline(order)
+            if deadline and now_wib() < deadline + timedelta(hours=24):
+                return False
+            outcome = 'cancel_unconfirmed'
+        saved = await _order_transition(_finish_cancel_review, order['order_id'], reference, outcome)
+        if saved:
+            _invalidate_order_caches(saved['user_id'])
+            if outcome == 'cancel_unconfirmed' and bot is not None:
+                await kirim_notif(bot, f"⚠️ Pembatalan belum terkonfirmasi. Periksa invoice "
+                                      f"<code>{esc(order['order_id'])}</code> di gateway.")
         return True
     if state in payment_status.TERMINAL_UNPAID:
         target = state

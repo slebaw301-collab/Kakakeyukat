@@ -95,7 +95,10 @@ class PreReleaseDatabaseTests(unittest.IsolatedAsyncioTestCase):
         if not prod_root:
             self.skipTest("Canonical production source fixture not supplied")
         old_dsn=self.new_database("production_schema")
-        env={**os.environ,"DATABASE_URL":old_dsn}
+        env = {
+            **os.environ, "DATABASE_URL": old_dsn, "BOT_TOKEN": "123:offline",
+            "ADMIN_ID": "456", "AUTOGOPAY_API_KEY": "offline",
+        }
         source=subprocess.run([sys.executable,"-c", "import bot; bot.init_pool(); bot.init_db(); "
                               "bot._claim_free.migrate(); bot._blast_schema_sync(); bot._pool.closeall()"],
                               cwd=Path(prod_root),env=env,capture_output=True,text=True)

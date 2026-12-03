@@ -124,6 +124,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({'success':False}, status=503)
         if behavior == 'rejected':
             return web.json_response({'success':False}, status=400)
+        if path == '/qris/cancel':
+            if behavior == '412':
+                return web.json_response({'success': False}, status=412)
+            if behavior == 'denied':
+                return web.json_response({'success': False})
+            return web.json_response({'success': True})
         if path == '/qris/status':
             reference = body['transaction_id']
             if behavior == 'expired':
@@ -147,6 +153,20 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def create(self, prepare=None):
         return await store.create_transaction_qris(5000, prepare or AsyncMock(return_value=None))
+
+    async def test_cancel_transport_failure_does_not_claim_final_status(self):
+        lookup = AsyncMock(return_value={"provider_transaction_id": "fixture-cancel", "status": "cancelled"})
+        with patch.object(store, "get_order_by_id", lookup), \
+             patch.object(store, "update_order_provider_status", AsyncMock()) as update_status:
+            for behavior in ("412", "denied", "timeout"):
+                self.behavior["/qris/cancel"] = behavior
+                self.assertIsNone(await store.cancel_transaction("test-cancel"))
+            self.behavior["/qris/cancel"] = "ok"
+            self.assertEqual(await store.cancel_transaction("test-cancel"), {"success": True})
+            lookup.return_value["payment_provider"] = "shopeepay"
+            self.assertIsNone(await store.cancel_transaction("test-cancel"))
+            self.assertEqual(len(self.calls), 4)
+            update_status.assert_not_awaited()
 
     async def test_authenticated_status_binds_outcomes_to_requested_invoice(self):
         self.behavior['/qris/status'] = 'expired'

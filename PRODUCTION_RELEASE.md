@@ -235,3 +235,19 @@ melayani akses Owner, tetapi belum mendukung enrollment Super Admin.
    kembali aktif. Pemulihan dari ZIP v4 membangun registry dari riwayat yang
    tersedia. Gunakan ZIP v5/snapshot terbaru untuk mengembalikan preferensi dan
    status registry yang telah dikumpulkan.
+
+## Gerbang rilis Hyper Store AWS setelah Phase 2A
+
+- Jalankan suite CI kandidat dengan PostgreSQL terisolasi dan fixture upgrade
+  `41e8065`. Pastikan hasilnya hijau dan jumlah tes yang dilewati nol.
+- Sebelum dan sesudah rollout, validasi `nginx -t`, HTTPS publik dan route
+  efektif `/webhook/autogopay` ke listener production di port `18080`.
+  Korelasikan probe GET berpenanda unik dengan HTTP 405 dan log production.
+  Pastikan probe tersebut tidak mencapai staging di port `8080`.
+- Gunakan fixture HMAC terisolasi untuk uji signature. Cocokkan callback
+  organik, settlement dan delivery untuk membuktikan end-to-end production.
+  Jika belum ada callback organik, catat verifikasi end-to-end masih tertunda.
+- Tahan rollout jika routing salah, ada poller ganda, atau bukti CI belum hijau.
+  Jika rollback aplikasi diperlukan, simpan referensi invoice dan daftar
+  review yang tertunda. Versi sebelum Phase 2B tidak membaca penanda cancel
+  baru. Pertahankan routing NGINX dan transaksi yang tercatat sejak rollout.

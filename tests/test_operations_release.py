@@ -427,6 +427,90 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(success["size_bytes"], 0)
         self.assertTrue(all(call.kwargs["chat_id"] == store.ADMIN_ID for call in api.send_document.await_args_list))
 
+    async def test_invalid_webhook_leaves_near_deadline_invoice_for_polling(self):
+        order_id = self.seed()
+        self.execute("UPDATE orders SET payment_expires_at=NOW()+INTERVAL '10 seconds'")
+        response = await store.autogopay_webhook_handler(
+            NS(read=AsyncMock(return_value=b'{}'), headers={"X-Signature": "invalid"})
+        )
+        self.assertEqual(response.status, 401)
+        self.assertIsNone((await store.get_order_by_id(order_id))["payment_verified_at"])
+        with patch.object(store, "_autogopay_get_status", AsyncMock(return_value={
+            "status": "completed", "provider_status": "settlement", "amount": 5000,
+        })):
+            await store._payment_poll_loop(None, order_id, "test", 20, "Buyer Uji", 5000, 0)
+        self.assertEqual((await store.get_order_by_id(order_id))["status"], "completed")
+
+    async def test_cancel_review_recovers_after_cancel_failure_and_settles_once(self):
+        order_id = self.seed()
+        waiting = await store.get_order_by_id(order_id)
+        self.assertEqual(await store.update_order_status(order_id, "cancelled"), 20)
+        # An ambiguous acknowledgement and a stale poll must leave the row recoverable.
+        with patch.object(store, "_autogopay_cancel_transaction", AsyncMock(return_value={"success": True})):
+            await store.cancel_transaction(order_id)
+        await store.update_order_provider_status(order_id, "pending")
+        cancelled, = await store._overdue_payment_batch(0)
+        self.assertEqual(cancelled["provider_status"], "cancel_review")
+        self.assertEqual(cancelled["provider_transaction_id"], "fixture-provider")
+        self.execute("""INSERT INTO orders(user_id,paket_id,order_id,harga_dibayar,provider_transaction_id)
+                        VALUES (20,'test','replacement',5000,'replacement-provider')""")
+
+        body = json.dumps({"event": "transaction.received", "transaction": {
+            "payment_method": "QRIS", "id": "fixture-provider", "status": "settlement", "amount": 5000,
+        }}).encode()
+        signature = hmac.new(store.AUTOGOPAY_API_KEY.encode(), body, hashlib.sha256).hexdigest()
+        request = NS(read=AsyncMock(return_value=body), headers={"X-Signature": signature})
+        bot = NS()
+        tasks = []
+
+        def schedule(coro, **kwargs):
+            tasks.append(asyncio.create_task(coro))
+
+        with patch.multiple(
+            store, _current_bot=bot, spawn_background=schedule, kirim_notif=AsyncMock(),
+            _process_completed_order_delivery=AsyncMock(),
+            _autogopay_get_status=AsyncMock(return_value={
+                "status": "completed", "provider_status": "settlement", "amount": 5000,
+            }),
+        ):
+            reply, _, _ = await asyncio.gather(
+                store.autogopay_webhook_handler(request),
+                store._check_provider_order(bot, waiting),
+                store._check_provider_order(bot, cancelled, deadline_reached=True),
+            )
+            await asyncio.gather(*tasks)
+            self.assertEqual(reply.status, 200)
+            store.kirim_notif.assert_awaited_once()
+            store._process_completed_order_delivery.assert_not_awaited()
+        old = await store.get_order_by_id(order_id)
+        self.assertEqual((old["status"], old["delivery_status"]), ("cancelled", "not_sent"))
+        self.assertIsNotNone(old["payment_verified_at"])
+        self.assertEqual((await store.get_order_by_id("replacement"))["status"], "waiting")
+        self.assertEqual(await store._overdue_payment_batch(0), [])
+
+    async def test_cancel_review_requires_final_status_or_escalates_at_cutoff(self):
+        order_id = self.seed()
+        await store.update_order_status(order_id, "cancelled")
+        for expired_window in (False, True):
+            if expired_window:
+                self.execute("UPDATE orders SET payment_expires_at=NOW()-INTERVAL '25 hours'")
+            row, = await store._overdue_payment_batch(0)
+            with patch.object(store, "_autogopay_get_status", AsyncMock(return_value=None)), \
+                 patch.object(store, "kirim_notif", AsyncMock()) as notify:
+                self.assertEqual(await store._check_provider_order(NS(), row), expired_window)
+                self.assertEqual(notify.await_count, int(expired_window))
+        self.assertEqual(await store._overdue_payment_batch(0), [])
+        self.assertEqual((await store.get_order_by_id(order_id))["provider_status"], "cancel_unconfirmed")
+
+    async def test_cancel_review_closes_on_confirmed_cancel_for_gopay(self):
+        order_id = self.seed()
+        await store.update_order_status(order_id, "cancelled")
+        row, = await store._overdue_payment_batch(0)
+        with patch.object(store, "_autogopay_get_status", AsyncMock(return_value={"status": "cancelled"})):
+            await store._check_provider_order(None, row)
+        self.assertEqual(await store._overdue_payment_batch(0), [])
+        self.assertIsNone((await store.get_order_by_id(order_id))["payment_verified_at"])
+
     async def test_webhook_poll_concurrency_and_restart_delivery_once(self):
         order_id = self.seed()
         event = {
